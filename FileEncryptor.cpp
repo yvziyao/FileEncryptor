@@ -317,11 +317,13 @@ static PwdCollect CollectDecryptPassword(HWND owner, const std::wstring& file,
 enum class TaskKind { Encrypt = 0, Decrypt = 1, SecureDelete = 2 };
 
 struct TaskMeta {
-    uint64_t     id        = 0;
-    TaskKind     kind      = TaskKind::Encrypt;
-    std::wstring label;                 // 单文件=文件名；批量="N 个文件"
-    int          fileCount = 0;
-    uint64_t     bytes     = 0;         // 预计工作量（含覆写倍数），只用于估时
+    uint64_t                  id;
+    TaskKind                  kind;
+    std::wstring              label;
+    int                       fileCount;
+    uint64_t                  bytes;      // 整批的总工作量
+    std::vector<std::wstring> files;      // 清单按文件逐行展示
+    std::vector<uint64_t>     fileBytes;  // 与 files 一一对应
 };
 
 // 一次加/解密任务。多次提交时进入队列，由同一个 worker 顺序处理，
@@ -357,6 +359,39 @@ static std::atomic<uint64_t> g_taskSeq(1);
 static std::atomic<int> g_cancelCurrent(0);
 struct TaskCancelled {};
 static void ThrowIfCancelled() { if (g_cancelCurrent.load() != 0) throw TaskCancelled{}; }
+// 当前正在处理的任务内的文件下标（-1 = 没在跑）；清单用它区分"进行中"和"等待"
+static std::atomic<int> g_runningFileIndex(-1);
+// 运行中任务的「剩余文件处理顺序」：队首是下一个要处理的下标。
+// 用户拖动排序 / 点 ✕ 跳过都只改这个表，worker 每轮从队首取，
+// 所以运行中批次里剩下的文件也能实时重排、实时跳过。
+static std::mutex g_orderMutex;
+static std::vector<int> g_runOrder;
+static uint64_t g_runOrderTask = 0;
+
+static void BeginFileOrder(uint64_t taskId, size_t n) {
+    std::lock_guard<std::mutex> lk(g_orderMutex);
+    g_runOrderTask = taskId;
+    g_runOrder.clear();
+    g_runOrder.reserve(n);
+    for (size_t i = 0; i < n; ++i) g_runOrder.push_back((int)i);
+}
+
+// 取下一个要处理的文件下标；-1 表示这一批已经全部处理/被跳过
+static int NextFileIndex() {
+    std::lock_guard<std::mutex> lk(g_orderMutex);
+    if (g_runOrder.empty()) return -1;
+    const int idx = g_runOrder.front();
+    g_runOrder.erase(g_runOrder.begin());
+    return idx;
+}
+
+// 停到这一批结束（异常退出时也要把顺序表清空，避免影响下一批）
+static void EndFileOrder() {
+    std::lock_guard<std::mutex> lk(g_orderMutex);
+    g_runOrder.clear();
+    g_runOrderTask = 0;
+}
+
 // 清单视图状态（只在 UI 线程读写）
 static bool g_taskListExpanded = false;
 static int  g_taskHotRow = -1;        // 悬停 / 拖动经过的行
@@ -1178,22 +1213,85 @@ static const int kTaskRowH    = 26;   // 设计像素：每行高度
 static const int kTaskFooterH = 22;   // 右下角小三角所在的那条
 static const int kTaskMaxRows = 5;    // 展开后最多直接列出几条（其余折成一行）
 
-static void SnapshotTasks(std::vector<TaskMeta>& out) {
+// 清单里的一行 = 一个文件（用户要的是"每个文件都能单独看到/跳过"）
+struct TaskRowItem {
+    uint64_t     taskId;
+    int          fileIndex;
+    TaskKind     kind;
+    std::wstring label;     // 文件名
+    uint64_t     bytes;
+    bool         running;   // 正在处理的那一个
+};
+
+// 快照：运行中任务里"尚未处理完"的文件 + 排队任务的全部文件
+static void SnapshotRows(std::vector<TaskRowItem>& out) {
     out.clear();
     std::lock_guard<std::mutex> lk(g_queueMutex);
-    if (g_runningMetaValid) out.push_back(g_runningMeta);
-    for (const auto& t : g_taskQueue) out.push_back(t.meta);
+    const int cur = g_runningFileIndex.load();
+    if (g_runningMetaValid) {
+        // 先放"正在写的这一个"，再按剩余顺序放后面的
+        const int n = (int)g_runningMeta.files.size();
+        auto pushRow = [&](int i, bool running) {
+            if (i < 0 || i >= n) return;
+            TaskRowItem it;
+            it.taskId    = g_runningMeta.id;
+            it.fileIndex = i;
+            it.kind      = g_runningMeta.kind;
+            it.label     = FileNameOf(g_runningMeta.files[(size_t)i]);
+            it.bytes     = (size_t)i < g_runningMeta.fileBytes.size()
+                               ? g_runningMeta.fileBytes[(size_t)i] : 0;
+            it.running   = running;
+            out.push_back(std::move(it));
+        };
+        if (cur >= 0) pushRow(cur, true);
+        {
+            std::lock_guard<std::mutex> lk2(g_orderMutex);
+            for (int idx : g_runOrder) pushRow(idx, false);
+        }
+    }
+    for (const auto& t : g_taskQueue) {
+        for (size_t i = 0; i < t.meta.files.size(); ++i) {
+            TaskRowItem it;
+            it.taskId    = t.meta.id;
+            it.fileIndex = (int)i;
+            it.kind      = t.meta.kind;
+            it.label     = FileNameOf(t.meta.files[i]);
+            it.bytes     = i < t.meta.fileBytes.size() ? t.meta.fileBytes[i] : 0;
+            it.running   = false;
+            out.push_back(std::move(it));
+        }
+    }
 }
 
-static bool TasksHaveRunning() {
-    std::lock_guard<std::mutex> lk(g_queueMutex);
-    return g_runningMetaValid;
+// ---- 运行中批次的剩余顺序操作 ----
+static void SkipRowInRunning(int fileIndex) {
+    std::lock_guard<std::mutex> lk(g_orderMutex);
+    for (size_t i = 0; i < g_runOrder.size(); ++i) {
+        if (g_runOrder[i] == fileIndex) { g_runOrder.erase(g_runOrder.begin() + i); return; }
+    }
+}
+
+// 把 rowA 位置的文件挪到 rowB 之前（两者都是运行中批次里的待处理行）
+static void MoveRowInRunning(int fromFileIndex, int toFileIndex) {
+    std::lock_guard<std::mutex> lk(g_orderMutex);
+    int fi = -1, ti = -1;
+    for (size_t i = 0; i < g_runOrder.size(); ++i) {
+        if (g_runOrder[i] == fromFileIndex) fi = (int)i;
+        if (g_runOrder[i] == toFileIndex)   ti = (int)i;
+    }
+    if (fi < 0 || ti < 0 || fi == ti) return;
+    const int v = g_runOrder[(size_t)fi];
+    g_runOrder.erase(g_runOrder.begin() + fi);
+    if (fi < ti) --ti;
+    if (ti < 0) ti = 0;
+    if (ti > (int)g_runOrder.size()) ti = (int)g_runOrder.size();
+    g_runOrder.insert(g_runOrder.begin() + ti, v);
 }
 
 // 清单额外占用的高度（0 = 没有任务，完全不占位）
 static int TaskPanelExtraHeight() {
-    std::vector<TaskMeta> v;
-    SnapshotTasks(v);
+    std::vector<TaskRowItem> v;
+    SnapshotRows(v);
     if (v.empty()) return 0;
     int h = UiPx(kTaskFooterH);
     if (g_taskListExpanded) {
@@ -1214,20 +1312,22 @@ static RECT TaskToggleRect(const RECT& rc) {
 
 // 每一行的矩形（只在展开时有效）。调用方必须传入同一份快照，
 // 否则"取行矩形"和"取任务列表"之间队列变化会导致下标越界。
-static void TaskRowRects(const RECT& rc, const std::vector<TaskMeta>& v,
+static void TaskRowRects(const RECT& rc, const std::vector<TaskRowItem>& v,
                          std::vector<RECT>& rows, RECT& overflow) {
     rows.clear();
     overflow = RECT{ 0, 0, 0, 0 };
     if (!g_taskListExpanded || v.empty()) return;
     const int pad   = UiPx(kMainSideMargin);
+    const int rowH  = UiPx(kTaskRowH);
     const int shown = (int)v.size() > kTaskMaxRows ? kTaskMaxRows : (int)v.size();
-    int y = rc.bottom - UiPx(kTaskFooterH) - shown * UiPx(kTaskRowH);
+    const bool more = (int)v.size() > shown;
+    // 行紧贴底部 footer（小三角那一行）的上沿，不留空档
+    int y = rc.bottom - UiPx(kTaskFooterH) - (shown + (more ? 1 : 0)) * rowH;
     for (int i = 0; i < shown; ++i) {
-        rows.push_back(RECT{ pad, y, rc.right - pad, y + UiPx(kTaskRowH) });
-        y += UiPx(kTaskRowH);
+        rows.push_back(RECT{ pad, y, rc.right - pad, y + rowH });
+        y += rowH;
     }
-    if ((int)v.size() > shown)
-        overflow = RECT{ pad, y, rc.right - pad, y + UiPx(kTaskRowH) };
+    if (more) overflow = RECT{ pad, y, rc.right - pad, y + rowH };
 }
 
 // 行尾的「放弃」小按钮
@@ -1237,24 +1337,85 @@ static RECT TaskCancelRect(const RECT& row) {
                  row.right - UiPx(4), row.top + (row.bottom - row.top - s) / 2 + s };
 }
 
-// 放弃第 uiIndex 条：运行中的发取消请求，排队的直接从队列里摘掉
-static void CancelTaskAt(int uiIndex) {
-    std::lock_guard<std::mutex> lk(g_queueMutex);
-    const int offset = g_runningMetaValid ? 1 : 0;
-    if (uiIndex < offset) { g_cancelCurrent = 1; return; }
-    const int qi = uiIndex - offset;
-    if (qi >= 0 && qi < (int)g_taskQueue.size())
-        g_taskQueue.erase(g_taskQueue.begin() + qi);
+// 从队列里摘掉某个任务的第 fileIndex 个文件（密码/保护策略是按文件下标对齐的，
+// 必须三张表一起删，否则后面的文件会拿到前一个文件的密码）
+static bool EraseFileFromTask(TaskRequest& t, int fileIndex) {
+    if (fileIndex < 0 || fileIndex >= (int)t.files.size()) return false;
+    t.files.erase(t.files.begin() + fileIndex);
+    if (fileIndex < (int)t.perFilePasswords.size())
+        t.perFilePasswords.erase(t.perFilePasswords.begin() + fileIndex);
+    if (fileIndex < (int)t.perFileProts.size())
+        t.perFileProts.erase(t.perFileProts.begin() + fileIndex);
+    if (fileIndex < (int)t.meta.files.size()) t.meta.files.erase(t.meta.files.begin() + fileIndex);
+    if (fileIndex < (int)t.meta.fileBytes.size())
+        t.meta.fileBytes.erase(t.meta.fileBytes.begin() + fileIndex);
+    t.meta.fileCount = (int)t.files.size();
+    return true;
 }
 
-// 拖动排序：只动"还没开始"的那些
-static void MoveQueueItem(int from, int to) {
-    std::lock_guard<std::mutex> lk(g_queueMutex);
-    const int n = (int)g_taskQueue.size();
+// 在同一个任务内把第 from 个文件挪到第 to 个位置（密码/保护策略跟着一起挪）
+static void MoveFileInTask(TaskRequest& t, int from, int to) {
+    const int n = (int)t.files.size();
     if (from < 0 || to < 0 || from >= n || to >= n || from == to) return;
-    TaskRequest t = std::move(g_taskQueue[from]);
-    g_taskQueue.erase(g_taskQueue.begin() + from);
-    g_taskQueue.insert(g_taskQueue.begin() + to, std::move(t));
+    auto moveOne = [&](auto& vec) {
+        if (from < (int)vec.size() && to <= (int)vec.size()) {
+            auto v = std::move(vec[from]);
+            vec.erase(vec.begin() + from);
+            vec.insert(vec.begin() + to, std::move(v));
+        }
+    };
+    moveOne(t.files);
+    moveOne(t.perFilePasswords);
+    moveOne(t.perFileProts);
+    moveOne(t.meta.files);
+    moveOne(t.meta.fileBytes);
+}
+
+// 点第 uiIndex 行的 ✕：只跳过这一个文件，剩下的继续处理
+static void CancelRowAt(int uiIndex) {
+    std::vector<TaskRowItem> rows;
+    SnapshotRows(rows);
+    if (uiIndex < 0 || uiIndex >= (int)rows.size()) return;
+    const TaskRowItem it = rows[(size_t)uiIndex];
+
+    if (g_runningMetaValid && g_runningMeta.id == it.taskId) {
+        if (it.fileIndex == g_runningFileIndex.load()) {
+            g_cancelCurrent = 1;   // 正在写：中断它（半成品随后被删掉），然后继续后面的
+        }
+        else {
+            SkipRowInRunning(it.fileIndex);   // 还没轮到：直接从顺序表里摘掉
+            if (g_mainWnd) PostMessageW(g_mainWnd, WM_APP_QUEUE_CHANGED, 0, 0);
+        }
+        return;
+    }
+
+    std::lock_guard<std::mutex> lk(g_queueMutex);
+    for (auto& t : g_taskQueue) {
+        if (t.meta.id == it.taskId) { EraseFileFromTask(t, it.fileIndex); return; }
+    }
+}
+
+// 拖动排序：同一批里还没开始的文件之间互换位置
+static void MoveRow(int from, int to) {
+    std::vector<TaskRowItem> rows;
+    SnapshotRows(rows);
+    if (from < 0 || to < 0 || from >= (int)rows.size() || to >= (int)rows.size()) return;
+    const TaskRowItem a = rows[(size_t)from];
+    const TaskRowItem b = rows[(size_t)to];
+    if (a.running || b.running) return;           // 正在写的那一个不动
+
+    // 同一批「正在运行」的剩余文件：改顺序表即可
+    if (g_runningMetaValid && a.taskId == b.taskId && g_runningMeta.id == a.taskId) {
+        MoveRowInRunning(a.fileIndex, b.fileIndex);
+        if (g_mainWnd) PostMessageW(g_mainWnd, WM_APP_QUEUE_CHANGED, 0, 0);
+        return;
+    }
+    if (a.taskId != b.taskId) return;             // 只动同一批里排队的
+
+    std::lock_guard<std::mutex> lk(g_queueMutex);
+    for (auto& t : g_taskQueue) {
+        if (t.meta.id == a.taskId) { MoveFileInTask(t, a.fileIndex, b.fileIndex); return; }
+    }
 }
 
 // 估算用吞吐量（平滑后的字节/秒）
@@ -1745,8 +1906,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_LBUTTONDOWN: {
         SetFocusRingFromKeyboard(false);
-        std::vector<TaskMeta> tasks;
-        SnapshotTasks(tasks);
+        std::vector<TaskRowItem> tasks;
+        SnapshotRows(tasks);
         if (!tasks.empty()) {
             RECT rc;
             GetClientRect(hWnd, &rc);
@@ -1767,15 +1928,14 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (!PtInRect(&rows[i], pt)) continue;
                 const RECT cr = TaskCancelRect(rows[i]);
                 if (PtInRect(&cr, pt)) {
-                    CancelTaskAt((int)i);
+                    CancelRowAt((int)i);
                     if (g_mainWnd) PostMessageW(g_mainWnd, WM_APP_QUEUE_CHANGED, 0, 0);
                     return 0;
                 }
-                // 拖动排序：只有排队中的任务能拖（运行中的固定在第一位）
-                const int qi = (int)i - (TasksHaveRunning() ? 1 : 0);
-                if (qi >= 0) {
+                // 拖动排序：只有"还没开始"的文件能拖
+                if (!tasks[i].running) {
                     g_taskDragActive = true;
-                    g_taskDragFrom   = qi;
+                    g_taskDragFrom   = (int)i;
                     SetCapture(hWnd);
                 }
                 return 0;
@@ -1790,18 +1950,14 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             ReleaseCapture();
             RECT rc;
             GetClientRect(hWnd, &rc);
-            std::vector<TaskMeta> tasks;
-            SnapshotTasks(tasks);
+            std::vector<TaskRowItem> tasks;
+            SnapshotRows(tasks);
             std::vector<RECT> rows;
             RECT overflow = {};
             TaskRowRects(rc, tasks, rows, overflow);
             const POINT pt = { (int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam) };
-            const int offset = TasksHaveRunning() ? 1 : 0;
             for (size_t i = 0; i < rows.size(); ++i) {
-                if (PtInRect(&rows[i], pt)) {
-                    MoveQueueItem(g_taskDragFrom, (int)i - offset);
-                    break;
-                }
+                if (PtInRect(&rows[i], pt)) { MoveRow(g_taskDragFrom, (int)i); break; }
             }
             g_taskDragFrom = -1;
             g_taskHotRow  = -1;
@@ -1814,8 +1970,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_MOUSEMOVE: {
         // 任务清单的悬停高亮（小三角 / 行 / 放弃按钮）
         {
-            std::vector<TaskMeta> tasks;
-            SnapshotTasks(tasks);
+            std::vector<TaskRowItem> tasks;
+            SnapshotRows(tasks);
             int  hotRow = -1, hotCancel = -1;
             bool hotToggle = false;
             if (!tasks.empty()) {
@@ -2114,8 +2270,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             // 批量任务清单：右下角小三角展开/收起
             {
-                std::vector<TaskMeta> tasks;
-                SnapshotTasks(tasks);
+                std::vector<TaskRowItem> tasks;
+                SnapshotRows(tasks);
                 if (!tasks.empty()) {
                     const RECT toggle = TaskToggleRect(rc);
                     if (g_taskHotToggle)
@@ -2131,11 +2287,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         std::vector<RECT> rows;
                         RECT overflow = {};
                         TaskRowRects(rc, tasks, rows, overflow);
-                        const bool haveRunning = TasksHaveRunning();
-                        uint64_t beforeBytes = 0;   // 排在该行之前的排队任务字节数
                         for (size_t i = 0; i < rows.size(); ++i) {
-                            const bool      running = (haveRunning && i == 0);
-                            const TaskMeta& t = tasks[i];
+                            const TaskRowItem& t = tasks[i];
+                            const bool running = t.running;
                             if ((int)i == g_taskHotRow)
                                 UiDrawRoundRect(dc, rows[i], UiPx(4), true, c.bgAlt, false, c.bgAlt);
 
@@ -2154,11 +2308,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             std::wstring right;
                             if (running) {
                                 right = std::to_wstring((int)(g_progShown + 0.5)) + L"%";
-                            }
-                            else if (g_taskBps > 1.0) {
-                                right = tr(L"剩余约 ", L"~")
-                                      + FormatEta((double)(beforeBytes + t.bytes) / g_taskBps);
-                                beforeBytes += t.bytes;
                             }
                             else {
                                 right = tr(L"等待中", L"Queued");
@@ -2182,7 +2331,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             const std::wstring more =
                                 tr(L"还有 ", L"and ")
                                 + std::to_wstring((int)tasks.size() - (int)rows.size())
-                                + tr(L" 个任务…", L" more tasks...");
+                                + tr(L" 个文件…", L" more files...");
                             UiDrawTextLine(dc, more, overflow, UiFont(UiPx(12), false),
                                            c.textMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                         }
@@ -2395,9 +2544,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_APP_QUEUE_CHANGED: {
-        std::vector<TaskMeta> tasks;
-        SnapshotTasks(tasks);
-        // 批量任务（>=2）自动展开清单，单个任务保持收起
+        std::vector<TaskRowItem> tasks;
+        SnapshotRows(tasks);
+        // 队列里的文件数 >= 2 就自动展开清单
         if (tasks.size() >= 2) g_taskListExpanded = true;
         if (tasks.empty()) {
             g_taskListExpanded = false;
@@ -2795,14 +2944,21 @@ static void RunSecureDeleteTask(const std::vector<std::wstring>& files, int pass
 
     int okCount = 0;
     std::wstring failedList;
-    for (size_t i = 0; i < files.size(); ++i) {
-        const std::wstring& f = files[i];
-        ProgressBeginFile(perFileBytes[i]);   // 缺了这句 g_progFileTotal 就是 0
+    for (int idx = NextFileIndex(); idx >= 0; idx = NextFileIndex()) {
+        g_runningFileIndex = idx;
+        const std::wstring& f = files[(size_t)idx];
+        ProgressBeginFile(perFileBytes[(size_t)idx]);   // 缺了这句 g_progFileTotal 就是 0
         postFileName(f);
         try {
             // 本地包装已把 fe:: 上报的累计字节转成增量，所以这里用 ProgressAdd
             SecureDeleteFile(f, usePasses, [](uint64_t n) { ProgressAdd(n); });
             ++okCount;
+        }
+        catch (const TaskCancelled&) {
+            // 正在覆写的这一个被放弃：已覆写的部分不回滚，跳过它继续下一个
+            ProgressEndFile();
+            g_cancelCurrent = 0;
+            continue;
         }
         catch (const std::exception& e) {
             // 把失败原因一并列出，否则用户只看到"失败"不知道为什么
@@ -2811,6 +2967,8 @@ static void RunSecureDeleteTask(const std::vector<std::wstring>& files, int pass
         ProgressEndFile();   // 缺了这句进度永远不跨文件累加
     }
 
+    g_runningFileIndex = -1;
+    EndFileOrder();
     // 收尾：对齐到 100% 并隐藏进度条（加解密路径也是这么做的）。
     // 少了它进度条会一直停在 100% 不消失。
     ProgressFinish();
@@ -3047,8 +3205,15 @@ static void EnqueueAndRun(TaskRequest task) {
                                             ? TaskKind::Decrypt
                                             : TaskKind::Encrypt));
     {
+        task.meta.files = task.files;
+        task.meta.fileBytes.clear();
+        task.meta.fileBytes.reserve(task.files.size());
         uint64_t bytes = 0;
-        for (const auto& f : task.files) bytes += FileSizeOfPath(f);
+        for (const auto& f : task.files) {
+            const uint64_t sz = FileSizeOfPath(f);
+            task.meta.fileBytes.push_back(sz * (uint64_t)(1 + task.deletePasses));
+            bytes += sz;
+        }
         task.meta.bytes = bytes * (uint64_t)(1 + task.deletePasses);
     }
 
@@ -3086,6 +3251,8 @@ static void EnqueueAndRun(TaskRequest task) {
             g_runningMeta      = req.meta;
             g_runningMetaValid = true;
         }
+        g_runningFileIndex = -1;
+        BeginFileOrder(req.meta.id, req.files.size());
 
         std::vector<std::wstring> files            = std::move(req.files);
         const bool                isSecureDelete   = req.isSecureDelete;
@@ -3170,9 +3337,10 @@ static void EnqueueAndRun(TaskRequest task) {
             PostMessageW(g_mainWnd, WM_APP_SHOW_MESSAGE, 0, (LPARAM)payload);
         };
 
-        for (size_t idx = 0; idx < files.size(); ++idx) {
-            const std::wstring& f = files[idx];
+        for (int idx = NextFileIndex(); idx >= 0; idx = NextFileIndex()) {
+            const std::wstring& f = files[(size_t)idx];
             const bool isEnc = (f.size() >= 4 && f.substr(f.size() - 4) == L".enc");
+            g_runningFileIndex = idx;
 
             // 进度条上方只显示文件名（超长省略号 + tooltip 显示完整路径），
             // 整体进度由下方“已完成 x / y”体现
@@ -3240,8 +3408,10 @@ static void EnqueueAndRun(TaskRequest task) {
             catch (const TaskCancelled&) {
                 // 放弃当前文件：删掉没写完的输出（加密是直接写最终 .enc 的），
                 // 源文件在成功产出后才删，所以这里源文件天然是完整的。
+                // 只跳过这一个文件，队列里剩下的继续处理。
                 DeleteFileW(out_path.c_str());
-                break;
+                g_cancelCurrent = 0;
+                continue;
             }
             catch (const std::exception& e) {
                 const std::wstring werr = narrow_to_wstring(e.what());
@@ -3262,6 +3432,8 @@ static void EnqueueAndRun(TaskRequest task) {
             }
         }
 
+        g_runningFileIndex = -1;
+        EndFileOrder();
         ProgressFinish();
 
         {
