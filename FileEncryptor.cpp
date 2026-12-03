@@ -394,6 +394,7 @@ static void EndFileOrder() {
 
 // 清单视图状态（只在 UI 线程读写）
 static bool g_taskListExpanded = false;
+static int  g_taskScroll = 0;        // 清单滚动：第一条可见行的下标
 static int  g_taskHotRow = -1;        // 悬停 / 拖动经过的行
 static int  g_taskHotCancel = -1;     // 悬停的「放弃」按钮所在行
 static bool g_taskHotToggle = false;  // 悬停在小三角上
@@ -1120,6 +1121,10 @@ static LRESULT CALLBACK MainBtnSubclassProc(HWND h, UINT msg, WPARAM wParam, LPA
     case WM_LBUTTONDOWN:
         SetFocusRingFromKeyboard(false);   // 鼠标操作：不再显示焦点环
         break;
+    case WM_MOUSEWHEEL:
+        // 滚轮会先发给"有焦点的子控件"（按钮），这里转发给主窗口去翻任务清单
+        SendMessageW(GetParent(h), WM_MOUSEWHEEL, wParam, lParam);
+        return 0;
     case WM_KEYDOWN:
         SetFocusRingFromKeyboard(true);   // 键盘操作：显示焦点环
         // 主窗口不是对话框，没有对话框管理器帮忙分发 Tab，这里自己处理：
@@ -1289,17 +1294,20 @@ static void MoveRowInRunning(int fromFileIndex, int toFileIndex) {
 }
 
 // 清单额外占用的高度（0 = 没有任务，完全不占位）
+// 可见行数：清单展开时最多 kTaskMaxRows 行，超出用滚轮翻
+static int VisibleTaskRows() {
+    std::vector<TaskRowItem> v;
+    SnapshotRows(v);
+    if (v.empty() || !g_taskListExpanded) return 0;
+    return (int)v.size() > kTaskMaxRows ? kTaskMaxRows : (int)v.size();
+}
+
 static int TaskPanelExtraHeight() {
     std::vector<TaskRowItem> v;
     SnapshotRows(v);
     if (v.empty()) return 0;
-    int h = UiPx(kTaskFooterH);
-    if (g_taskListExpanded) {
-        const int shown = (int)v.size() > kTaskMaxRows ? kTaskMaxRows : (int)v.size();
-        h += shown * UiPx(kTaskRowH);
-        if ((int)v.size() > shown) h += UiPx(kTaskRowH);   // 「还有 N 项」那一行
-    }
-    return h;
+    // 少于一屏时高度正好等于内容，不留空档
+    return UiPx(kTaskFooterH) + VisibleTaskRows() * UiPx(kTaskRowH);
 }
 
 // 右下角小三角
@@ -1312,22 +1320,33 @@ static RECT TaskToggleRect(const RECT& rc) {
 
 // 每一行的矩形（只在展开时有效）。调用方必须传入同一份快照，
 // 否则"取行矩形"和"取任务列表"之间队列变化会导致下标越界。
+// rows[i] 对应"清单里的第 g_taskScroll + i 条"；调用方用 TaskRowIndex(i) 换算
 static void TaskRowRects(const RECT& rc, const std::vector<TaskRowItem>& v,
-                         std::vector<RECT>& rows, RECT& overflow) {
+                         std::vector<RECT>& rows, RECT& /*overflow*/) {
     rows.clear();
-    overflow = RECT{ 0, 0, 0, 0 };
     if (!g_taskListExpanded || v.empty()) return;
     const int pad   = UiPx(kMainSideMargin);
     const int rowH  = UiPx(kTaskRowH);
     const int shown = (int)v.size() > kTaskMaxRows ? kTaskMaxRows : (int)v.size();
-    const bool more = (int)v.size() > shown;
     // 行紧贴底部 footer（小三角那一行）的上沿，不留空档
-    int y = rc.bottom - UiPx(kTaskFooterH) - (shown + (more ? 1 : 0)) * rowH;
+    int y = rc.bottom - UiPx(kTaskFooterH) - shown * rowH;
     for (int i = 0; i < shown; ++i) {
         rows.push_back(RECT{ pad, y, rc.right - pad, y + rowH });
         y += rowH;
     }
-    if (more) overflow = RECT{ pad, y, rc.right - pad, y + rowH };
+}
+
+static int TaskRowIndex(int visibleIndex) { return g_taskScroll + visibleIndex; }
+
+static void ClampTaskScroll() {
+    std::vector<TaskRowItem> vv;
+    SnapshotRows(vv);
+    const int n = (int)vv.size();
+    const int shown = n > kTaskMaxRows ? kTaskMaxRows : n;
+    const int maxScroll = n - shown;
+    if (maxScroll <= 0) g_taskScroll = 0;
+    else if (g_taskScroll > maxScroll) g_taskScroll = maxScroll;
+    if (g_taskScroll < 0) g_taskScroll = 0;
 }
 
 // 行尾的「放弃」小按钮
@@ -1916,6 +1935,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const RECT toggle = TaskToggleRect(rc);
             if (PtInRect(&toggle, pt)) {
                 g_taskListExpanded = !g_taskListExpanded;
+                if (!g_taskListExpanded) g_taskScroll = 0;
+                ClampTaskScroll();
                 SetBusyLayout(g_progVisible);
                 InvalidateRect(hWnd, NULL, FALSE);
                 return 0;
@@ -1928,14 +1949,17 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (!PtInRect(&rows[i], pt)) continue;
                 const RECT cr = TaskCancelRect(rows[i]);
                 if (PtInRect(&cr, pt)) {
-                    CancelRowAt((int)i);
+                    CancelRowAt(TaskRowIndex((int)i));
                     if (g_mainWnd) PostMessageW(g_mainWnd, WM_APP_QUEUE_CHANGED, 0, 0);
                     return 0;
                 }
                 // 拖动排序：只有"还没开始"的文件能拖
-                if (!tasks[i].running) {
-                    g_taskDragActive = true;
-                    g_taskDragFrom   = (int)i;
+                {
+                    const size_t gi = (size_t)TaskRowIndex((int)i);
+                    if (gi < tasks.size() && !tasks[gi].running) {
+                        g_taskDragActive = true;
+                        g_taskDragFrom   = (int)gi;
+                    }
                     SetCapture(hWnd);
                 }
                 return 0;
@@ -1957,7 +1981,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             TaskRowRects(rc, tasks, rows, overflow);
             const POINT pt = { (int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam) };
             for (size_t i = 0; i < rows.size(); ++i) {
-                if (PtInRect(&rows[i], pt)) { MoveRow(g_taskDragFrom, (int)i); break; }
+                if (PtInRect(&rows[i], pt)) { MoveRow(g_taskDragFrom, TaskRowIndex((int)i)); break; }
             }
             g_taskDragFrom = -1;
             g_taskHotRow  = -1;
@@ -2288,7 +2312,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         RECT overflow = {};
                         TaskRowRects(rc, tasks, rows, overflow);
                         for (size_t i = 0; i < rows.size(); ++i) {
-                            const TaskRowItem& t = tasks[i];
+                            const size_t gi = (size_t)TaskRowIndex((int)i);
+                            if (gi >= tasks.size()) break;
+                            const TaskRowItem& t = tasks[gi];
                             const bool running = t.running;
                             if ((int)i == g_taskHotRow)
                                 UiDrawRoundRect(dc, rows[i], UiPx(4), true, c.bgAlt, false, c.bgAlt);
@@ -2327,13 +2353,23 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                 UiDrawTextLine(dc, L"\uE711", cr, xi, c.textMuted,
                                                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                         }
-                        if (!IsRectEmpty(&overflow)) {
-                            const std::wstring more =
-                                tr(L"还有 ", L"and ")
-                                + std::to_wstring((int)tasks.size() - (int)rows.size())
-                                + tr(L" 个文件…", L" more files...");
-                            UiDrawTextLine(dc, more, overflow, UiFont(UiPx(12), false),
-                                           c.textMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                        // 超过一屏时画一条细滚动条（原生 scrollbar 控件在这种自绘弹层里不协调）
+                        if ((int)tasks.size() > (int)rows.size() && !rows.empty()) {
+                            const int padR = UiPx(kMainSideMargin);
+                            RECT track{ rc.right - padR + UiPx(4), rows.front().top,
+                                        rc.right - padR + UiPx(8), rows.back().bottom };
+                            UiDrawRoundRect(dc, track, UiPx(2), true, c.bgAlt, false, c.bgAlt);
+                            const int n = (int)tasks.size();
+                            const int shown = (int)rows.size();
+                            const int trackH = track.bottom - track.top;
+                            int thumbH = trackH * shown / n;
+                            if (thumbH < UiPx(16)) thumbH = UiPx(16);
+                            int maxScroll = n - shown;
+                            int thumbY = track.top;
+                            if (maxScroll > 0)
+                                thumbY = track.top + (trackH - thumbH) * g_taskScroll / maxScroll;
+                            RECT thumb{ track.left, thumbY, track.right, thumbY + thumbH };
+                            UiDrawRoundRect(dc, thumb, UiPx(2), true, c.textMuted, false, c.textMuted);
                         }
                     }
                 }
@@ -2548,6 +2584,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         SnapshotRows(tasks);
         // 队列里的文件数 >= 2 就自动展开清单
         if (tasks.size() >= 2) g_taskListExpanded = true;
+        ClampTaskScroll();
         if (tasks.empty()) {
             g_taskListExpanded = false;
             g_taskHotRow = g_taskHotCancel = -1;
@@ -2616,6 +2653,34 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_APP_ASK_OUTPUT_PATH:
         return HandleAskOutputPath(hWnd, lParam);
+
+    case WM_MOUSEWHEEL: {
+        // 清单超过一屏：滚轮翻页（只在展开且指针落在清单区域时生效）
+        if (g_taskListExpanded) {
+            std::vector<TaskRowItem> tasks;
+            SnapshotRows(tasks);
+            if ((int)tasks.size() > kTaskMaxRows) {
+                POINT pt = { (int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam) };
+                ScreenToClient(hWnd, &pt);
+                RECT rc;
+                GetClientRect(hWnd, &rc);
+                std::vector<RECT> rows;
+                RECT dummy = {};
+                TaskRowRects(rc, tasks, rows, dummy);
+                if (!rows.empty() && pt.y >= rows.front().top && pt.y <= rc.bottom) {
+                    const int delta = GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA;
+                    const int shown = (int)rows.size();
+                    const int maxScroll = (int)tasks.size() - shown;
+                    g_taskScroll -= delta;
+                    if (g_taskScroll < 0) g_taskScroll = 0;
+                    if (g_taskScroll > maxScroll) g_taskScroll = maxScroll;
+                    InvalidateRect(hWnd, NULL, FALSE);
+                    return 0;
+                }
+            }
+        }
+        break;
+    }
 
     case WM_TIMER: {
         if (wParam == TIMER_LAUNCH_GROUP) {
