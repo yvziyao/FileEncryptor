@@ -311,6 +311,19 @@ static bool CollectEncryptPassword(HWND owner, const std::wstring& subtitle,
 static PwdCollect CollectDecryptPassword(HWND owner, const std::wstring& file,
                                          std::string& outPwd, std::wstring& blockedMsg);
 
+// ---------- 任务清单 ----------
+// 批量处理时主窗口可以展开一张清单：看得见还有几个、大概还要多久、
+// 能单独放弃某一条，也能拖动调整尚未开始的顺序。
+enum class TaskKind { Encrypt = 0, Decrypt = 1, SecureDelete = 2 };
+
+struct TaskMeta {
+    uint64_t     id        = 0;
+    TaskKind     kind      = TaskKind::Encrypt;
+    std::wstring label;                 // 单文件=文件名；批量="N 个文件"
+    int          fileCount = 0;
+    uint64_t     bytes     = 0;         // 预计工作量（含覆写倍数），只用于估时
+};
+
 // 一次加/解密任务。多次提交时进入队列，由同一个 worker 顺序处理，
 // 因此“有任务在跑时再次创建任务”不再报错，而是排队等待。
 struct TaskRequest {
@@ -327,12 +340,30 @@ struct TaskRequest {
     int                       deletePasses = 0;
     // 删除文件夹时：里面的文件删完后，这些目录也要一并移除（自底向上）
     std::vector<std::wstring> dirsToRemove;
+    // 给任务清单用的展示信息
+    TaskMeta                  meta;
 };
 
 // 待处理任务队列（std::deque 由 g_queueMutex 保护）。
 // 放在 TaskRequest 之后：它要用到这个类型。
 static std::mutex g_queueMutex;
 static std::deque<TaskRequest> g_taskQueue;
+
+// 运行中任务的信息（由 g_queueMutex 保护）：清单第一项
+static TaskMeta g_runningMeta;
+static bool     g_runningMetaValid = false;
+static std::atomic<uint64_t> g_taskSeq(1);
+// 放弃当前任务：进度回调里抛出 TaskCancelled，加密/解密/覆写三层都能立刻停下
+static std::atomic<int> g_cancelCurrent(0);
+struct TaskCancelled {};
+static void ThrowIfCancelled() { if (g_cancelCurrent.load() != 0) throw TaskCancelled{}; }
+// 清单视图状态（只在 UI 线程读写）
+static bool g_taskListExpanded = false;
+static int  g_taskHotRow = -1;        // 悬停 / 拖动经过的行
+static int  g_taskHotCancel = -1;     // 悬停的「放弃」按钮所在行
+static bool g_taskHotToggle = false;  // 悬停在小三角上
+static bool g_taskDragActive = false;
+static int  g_taskDragFrom = -1;
 
 // 投递到主线程显示的提示框负载
 struct UiMessagePayload {
@@ -553,6 +584,7 @@ public:
         const double u = (double)(unit ? unit : 1);
         bool started = false;
         fe::ProgressFn prog = [&](uint64_t cur, uint64_t total) {
+            ThrowIfCancelled();
             if (!started) { ProgressBeginFile(unit ? unit : 1); started = true; }
             ProgressSetFile(total ? (uint64_t)((double)cur / (double)total * u) : 0);
         };
@@ -583,6 +615,7 @@ void FileEncryptor::DecryptImpl(const std::wstring& input_path, const std::wstri
     const double u = (double)(unit ? unit : 1);
     bool started = false;
     fe::ProgressFn prog = [&](uint64_t cur, uint64_t total) {
+        ThrowIfCancelled();
         if (!started) { ProgressBeginFile(unit ? unit : 1); started = true; }
         ProgressSetFile(total ? (uint64_t)((double)cur / (double)total * u) : 0);
     };
@@ -600,6 +633,7 @@ static void SecureDeleteFile(const std::wstring& wPath, int passes,
         // 进度呈平方级暴涨（10GB 覆写只写几十 MB 就冲到 100%）。
         uint64_t last = 0;
         fe::SecureDeleteFile(wPath, passes, [&onProgress, &last](uint64_t cur, uint64_t) {
+            ThrowIfCancelled();
             if (cur > last) { onProgress(cur - last); last = cur; }
         });
     } else {
@@ -693,6 +727,22 @@ std::wstring PickFolderDialog(HWND owner, const std::wstring& initial) {
         dlg->Release();
     }
     return result;
+}
+
+static std::vector<std::wstring> PickFilesMulti(HWND owner);
+
+// 选文件还是选文件夹。
+// 系统的文件对话框只能二选一（FOS_PICKFOLDERS 与 FOS_FILEMUSTEXIST 互斥），
+// 没有"文件或文件夹都行"的模式，所以用 Shift 区分：
+// 普通点击 = 选文件（可多选）；按住 Shift 点击 = 选一个文件夹（整个目录递归处理）。
+static std::vector<std::wstring> PickFilesOrFolder(HWND owner, bool folderMode) {
+    std::vector<std::wstring> out;
+    if (folderMode) {
+        const std::wstring dir = PickFolderDialog(owner, L"");
+        if (!dir.empty()) out.push_back(dir);
+        return out;
+    }
+    return PickFilesMulti(owner);
 }
 
 // 多选文件选择器。加密 / 解密 / 安全删除共用，所以按钮和拖放能走同一条批量流程。
@@ -852,6 +902,7 @@ static void CollectFilesRecursive(const std::wstring& path, std::vector<std::wst
 // 主窗口尺寸是固定的（不可拉伸），但会在“空闲”和“工作中”两种高度之间切换：
 // 空闲时紧凑，工作时才为进度条与取消按钮让出空间，避免下方留一大片空白。
 #define ANIM_TIMER_ID 1
+#define TASK_TIMER_ID 4   // 任务清单刷新（估算剩余时间）；不能与 TIMER_BG_EXIT(2) 撞号
 #define ANIM_FRAME_MS 15
 
 static bool      g_animRunning = false;
@@ -905,11 +956,10 @@ static bool DropExtractFiles(IDataObject* data, std::vector<std::wstring>& out) 
             wchar_t buf[MAX_PATH * 4];
             if (DragQueryFileW(hDrop, i, buf, _countof(buf))) {
                 std::wstring p(buf);
-                const DWORD attrs = GetFileAttributesW(p.c_str());
-                if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY))
-                    CollectFilesRecursive(p, out);
-                else
-                    out.push_back(p);
+                // 原样保留路径：文件夹不能在这里展开成文件列表，
+                // 否则安全删除拿不到"要一并移除的目录"，删完文件会留下空文件夹。
+                // 需要展开的地方（加密/解密）自己再递归。
+                out.push_back(p);
             }
         }
         GlobalUnlock(med.hGlobal);
@@ -1123,14 +1173,116 @@ static void ProgressRects(const RECT& rc, RECT& file, RECT& bar, RECT& info) {
              bar.bottom + UiPx(kMainRowGap) + UiPx(kMainRowHeight) };
 }
 
+// ---------- 批量任务清单（进度区下方，右下角小三角展开） ----------
+static const int kTaskRowH    = 26;   // 设计像素：每行高度
+static const int kTaskFooterH = 22;   // 右下角小三角所在的那条
+static const int kTaskMaxRows = 5;    // 展开后最多直接列出几条（其余折成一行）
+
+static void SnapshotTasks(std::vector<TaskMeta>& out) {
+    out.clear();
+    std::lock_guard<std::mutex> lk(g_queueMutex);
+    if (g_runningMetaValid) out.push_back(g_runningMeta);
+    for (const auto& t : g_taskQueue) out.push_back(t.meta);
+}
+
+static bool TasksHaveRunning() {
+    std::lock_guard<std::mutex> lk(g_queueMutex);
+    return g_runningMetaValid;
+}
+
+// 清单额外占用的高度（0 = 没有任务，完全不占位）
+static int TaskPanelExtraHeight() {
+    std::vector<TaskMeta> v;
+    SnapshotTasks(v);
+    if (v.empty()) return 0;
+    int h = UiPx(kTaskFooterH);
+    if (g_taskListExpanded) {
+        const int shown = (int)v.size() > kTaskMaxRows ? kTaskMaxRows : (int)v.size();
+        h += shown * UiPx(kTaskRowH);
+        if ((int)v.size() > shown) h += UiPx(kTaskRowH);   // 「还有 N 项」那一行
+    }
+    return h;
+}
+
+// 右下角小三角
+static RECT TaskToggleRect(const RECT& rc) {
+    const int size = UiPx(20);
+    const int bottom = rc.bottom - UiPx(0);
+    const int left = rc.right - UiPx(kMainSideMargin) - size;
+    return RECT{ left, bottom - size - UiPx(1), left + size, bottom - UiPx(1) };
+}
+
+// 每一行的矩形（只在展开时有效）。调用方必须传入同一份快照，
+// 否则"取行矩形"和"取任务列表"之间队列变化会导致下标越界。
+static void TaskRowRects(const RECT& rc, const std::vector<TaskMeta>& v,
+                         std::vector<RECT>& rows, RECT& overflow) {
+    rows.clear();
+    overflow = RECT{ 0, 0, 0, 0 };
+    if (!g_taskListExpanded || v.empty()) return;
+    const int pad   = UiPx(kMainSideMargin);
+    const int shown = (int)v.size() > kTaskMaxRows ? kTaskMaxRows : (int)v.size();
+    int y = rc.bottom - UiPx(kTaskFooterH) - shown * UiPx(kTaskRowH);
+    for (int i = 0; i < shown; ++i) {
+        rows.push_back(RECT{ pad, y, rc.right - pad, y + UiPx(kTaskRowH) });
+        y += UiPx(kTaskRowH);
+    }
+    if ((int)v.size() > shown)
+        overflow = RECT{ pad, y, rc.right - pad, y + UiPx(kTaskRowH) };
+}
+
+// 行尾的「放弃」小按钮
+static RECT TaskCancelRect(const RECT& row) {
+    const int s = UiPx(18);
+    return RECT{ row.right - s - UiPx(4), row.top + (row.bottom - row.top - s) / 2,
+                 row.right - UiPx(4), row.top + (row.bottom - row.top - s) / 2 + s };
+}
+
+// 放弃第 uiIndex 条：运行中的发取消请求，排队的直接从队列里摘掉
+static void CancelTaskAt(int uiIndex) {
+    std::lock_guard<std::mutex> lk(g_queueMutex);
+    const int offset = g_runningMetaValid ? 1 : 0;
+    if (uiIndex < offset) { g_cancelCurrent = 1; return; }
+    const int qi = uiIndex - offset;
+    if (qi >= 0 && qi < (int)g_taskQueue.size())
+        g_taskQueue.erase(g_taskQueue.begin() + qi);
+}
+
+// 拖动排序：只动"还没开始"的那些
+static void MoveQueueItem(int from, int to) {
+    std::lock_guard<std::mutex> lk(g_queueMutex);
+    const int n = (int)g_taskQueue.size();
+    if (from < 0 || to < 0 || from >= n || to >= n || from == to) return;
+    TaskRequest t = std::move(g_taskQueue[from]);
+    g_taskQueue.erase(g_taskQueue.begin() + from);
+    g_taskQueue.insert(g_taskQueue.begin() + to, std::move(t));
+}
+
+// 估算用吞吐量（平滑后的字节/秒）
+static double   g_taskBps = 0.0;
+static uint64_t g_taskBpsLastBytes = 0;
+static DWORD    g_taskBpsLastTick = 0;
+static void UpdateTaskThroughput() {
+    const DWORD now = GetTickCount();
+    const uint64_t cur = g_progDoneBytes.load() + g_progFileDone.load();
+    if (g_taskBpsLastTick == 0) { g_taskBpsLastTick = now; g_taskBpsLastBytes = cur; return; }
+    const DWORD dt = now - g_taskBpsLastTick;
+    if (dt < 250) return;
+    const double inst = (double)(cur - g_taskBpsLastBytes) * 1000.0 / (double)dt;
+    g_taskBps = (g_taskBps > 1.0) ? (g_taskBps * 0.7 + inst * 0.3) : inst;
+    if (g_taskBps < 1.0) g_taskBps = 0.0;
+    g_taskBpsLastTick = now;
+    g_taskBpsLastBytes = cur;
+}
+
 // 高度由 ProgressRects 反推：之前 MainClientHeight 自己把 18/6/16 抄了一遍，
 // 改进度区布局时很容易只改一处、导致底部多出或少掉一条空白。
 static int MainClientHeight(bool busy) {
-    if (!busy) return UiPx(kMainBtnY) + UiPx(kMainBtnH) + UiPx(kMainSideMargin);
+    const int extra = TaskPanelExtraHeight();
+    if (!busy) return UiPx(kMainBtnY) + UiPx(kMainBtnH) + UiPx(kMainSideMargin) + extra;
     RECT rc = { 0, 0, 0, 0 };
     RECT file = {}, bar = {}, info = {};
     ProgressRects(rc, file, bar, info);
-    return info.bottom + UiPx(kMainSideMargin);
+    return info.bottom + UiPx(kMainSideMargin) + extra;
 }
 
 // 摆放子控件；位置尺寸都没变时直接跳过 SetWindowPos。
@@ -1591,11 +1743,107 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return DefWindowProcW(hWnd, msg, wParam, lParam);
 
-    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDOWN: {
         SetFocusRingFromKeyboard(false);
+        std::vector<TaskMeta> tasks;
+        SnapshotTasks(tasks);
+        if (!tasks.empty()) {
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            const POINT pt = { (int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam) };
+
+            const RECT toggle = TaskToggleRect(rc);
+            if (PtInRect(&toggle, pt)) {
+                g_taskListExpanded = !g_taskListExpanded;
+                SetBusyLayout(g_progVisible);
+                InvalidateRect(hWnd, NULL, FALSE);
+                return 0;
+            }
+
+            std::vector<RECT> rows;
+            RECT overflow = {};
+            TaskRowRects(rc, tasks, rows, overflow);
+            for (size_t i = 0; i < rows.size(); ++i) {
+                if (!PtInRect(&rows[i], pt)) continue;
+                const RECT cr = TaskCancelRect(rows[i]);
+                if (PtInRect(&cr, pt)) {
+                    CancelTaskAt((int)i);
+                    if (g_mainWnd) PostMessageW(g_mainWnd, WM_APP_QUEUE_CHANGED, 0, 0);
+                    return 0;
+                }
+                // 拖动排序：只有排队中的任务能拖（运行中的固定在第一位）
+                const int qi = (int)i - (TasksHaveRunning() ? 1 : 0);
+                if (qi >= 0) {
+                    g_taskDragActive = true;
+                    g_taskDragFrom   = qi;
+                    SetCapture(hWnd);
+                }
+                return 0;
+            }
+        }
         break;
+    }
+
+    case WM_LBUTTONUP: {
+        if (g_taskDragActive) {
+            g_taskDragActive = false;
+            ReleaseCapture();
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            std::vector<TaskMeta> tasks;
+            SnapshotTasks(tasks);
+            std::vector<RECT> rows;
+            RECT overflow = {};
+            TaskRowRects(rc, tasks, rows, overflow);
+            const POINT pt = { (int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam) };
+            const int offset = TasksHaveRunning() ? 1 : 0;
+            for (size_t i = 0; i < rows.size(); ++i) {
+                if (PtInRect(&rows[i], pt)) {
+                    MoveQueueItem(g_taskDragFrom, (int)i - offset);
+                    break;
+                }
+            }
+            g_taskDragFrom = -1;
+            g_taskHotRow  = -1;
+            InvalidateRect(hWnd, NULL, FALSE);
+            return 0;
+        }
+        break;
+    }
 
     case WM_MOUSEMOVE: {
+        // 任务清单的悬停高亮（小三角 / 行 / 放弃按钮）
+        {
+            std::vector<TaskMeta> tasks;
+            SnapshotTasks(tasks);
+            int  hotRow = -1, hotCancel = -1;
+            bool hotToggle = false;
+            if (!tasks.empty()) {
+                RECT rc;
+                GetClientRect(hWnd, &rc);
+                const POINT pt = { (int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam) };
+                const RECT toggle = TaskToggleRect(rc);
+                hotToggle = PtInRect(&toggle, pt) != 0;
+                std::vector<RECT> rows;
+                RECT overflow = {};
+                TaskRowRects(rc, tasks, rows, overflow);
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    if (!PtInRect(&rows[i], pt)) continue;
+                    hotRow = (int)i;
+                    const RECT cr = TaskCancelRect(rows[i]);
+                    if (PtInRect(&cr, pt)) hotCancel = (int)i;
+                    break;
+                }
+            }
+            if (hotRow != g_taskHotRow || hotCancel != g_taskHotCancel ||
+                hotToggle != g_taskHotToggle) {
+                g_taskHotRow    = hotRow;
+                g_taskHotCancel = hotCancel;
+                g_taskHotToggle = hotToggle;
+                InvalidateRect(hWnd, NULL, FALSE);
+            }
+        }
+
         // 按钮悬停由各自的子类化过程（MainBtnSubclassProc）负责：
         // 鼠标位于子控件之上时，父窗口根本收不到 WM_MOUSEMOVE。
         // 父窗口这里只需要：长文件名的 tooltip + 跟踪鼠标离开事件。
@@ -1817,7 +2065,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 // 进度条上方：当前文件名（不含路径，否则显示不全）。
                 // 用半粗体与下面的 45%/剩余时间行拉开层级；超长名用省略号，
                 // 完整路径由 tooltip 补足（见 UpdateFileNameTooltip）。
-                UiDrawTextLine(dc, g_progFileName, fileRc, UiFont(UiPx(13), true), c.text,
+                UiDrawTextLine(dc, g_progFileName, fileRc, UiFont(UiPx(13), false), c.text,
                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 // 顶点带一点点圆角即可，不要做成两端半圆
                 const int radius = UiPx(3);
@@ -1861,6 +2109,84 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                          + L" / " + std::to_wstring(total);
                     UiDrawTextLine(dc, q, info, UiFont(UiPx(13), false), c.textMuted,
                                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                }
+            }
+
+            // 批量任务清单：右下角小三角展开/收起
+            {
+                std::vector<TaskMeta> tasks;
+                SnapshotTasks(tasks);
+                if (!tasks.empty()) {
+                    const RECT toggle = TaskToggleRect(rc);
+                    if (g_taskHotToggle)
+                        UiDrawRoundRect(dc, toggle, UiPx(4), true, c.bgAlt, false, c.bgAlt);
+                    HFONT chev = UiIconFont(UiPx(11));
+                    if (chev) {
+                        UiDrawTextLine(dc, g_taskListExpanded ? L"\uE70E" : L"\uE70D", toggle,
+                                       chev, c.textMuted,
+                                       DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    }
+
+                    if (g_taskListExpanded) {
+                        std::vector<RECT> rows;
+                        RECT overflow = {};
+                        TaskRowRects(rc, tasks, rows, overflow);
+                        const bool haveRunning = TasksHaveRunning();
+                        uint64_t beforeBytes = 0;   // 排在该行之前的排队任务字节数
+                        for (size_t i = 0; i < rows.size(); ++i) {
+                            const bool      running = (haveRunning && i == 0);
+                            const TaskMeta& t = tasks[i];
+                            if ((int)i == g_taskHotRow)
+                                UiDrawRoundRect(dc, rows[i], UiPx(4), true, c.bgAlt, false, c.bgAlt);
+
+                            std::wstring kindTxt =
+                                t.kind == TaskKind::SecureDelete ? tr(L"删除", L"Delete")
+                              : t.kind == TaskKind::Decrypt      ? tr(L"解密", L"Decrypt")
+                                                                  : tr(L"加密", L"Encrypt");
+                            RECT trc = rows[i];
+                            trc.left += UiPx(6);
+                            trc.right -= UiPx(150);
+                            UiDrawTextLine(dc, L"[" + kindTxt + L"] " + t.label, trc,
+                                           UiFont(UiPx(12), false),
+                                           running ? c.text : c.textMuted,
+                                           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+                            std::wstring right;
+                            if (running) {
+                                right = std::to_wstring((int)(g_progShown + 0.5)) + L"%";
+                            }
+                            else if (g_taskBps > 1.0) {
+                                right = tr(L"剩余约 ", L"~")
+                                      + FormatEta((double)(beforeBytes + t.bytes) / g_taskBps);
+                                beforeBytes += t.bytes;
+                            }
+                            else {
+                                right = tr(L"等待中", L"Queued");
+                            }
+                            RECT srt = rows[i];
+                            srt.left  = srt.right - UiPx(146);
+                            srt.right -= UiPx(26);
+                            UiDrawTextLine(dc, right, srt, UiFont(UiPx(12), false), c.textMuted,
+                                           DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+                            // 行尾「放弃」
+                            const RECT cr = TaskCancelRect(rows[i]);
+                            if ((int)i == g_taskHotCancel)
+                                UiDrawRoundRect(dc, cr, UiPx(3), true, c.bg, false, c.bg);
+                            HFONT xi = UiIconFont(UiPx(10));
+                            if (xi)
+                                UiDrawTextLine(dc, L"\uE711", cr, xi, c.textMuted,
+                                               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                        }
+                        if (!IsRectEmpty(&overflow)) {
+                            const std::wstring more =
+                                tr(L"还有 ", L"and ")
+                                + std::to_wstring((int)tasks.size() - (int)rows.size())
+                                + tr(L" 个任务…", L" more tasks...");
+                            UiDrawTextLine(dc, more, overflow, UiFont(UiPx(12), false),
+                                           c.textMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                        }
+                    }
                 }
             }
         }
@@ -1907,7 +2233,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         // 安全删除：选文件 -> 二次确认 -> 入队（与加解密共用批量/进度/托盘）
         if (id == 3) {
-            std::vector<std::wstring> picked = PickFilesMulti(hWnd);
+            std::vector<std::wstring> picked =
+                PickFilesOrFolder(hWnd, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
             if (picked.empty()) {
                 break;
             }
@@ -1918,7 +2245,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (id == 1 || id == 2) { // 加密 / 解密（支持多选）
             const bool encrypting = (id == 1);
 
-            std::vector<std::wstring> picked = PickFilesMulti(hWnd);
+            std::vector<std::wstring> picked =
+                PickFilesOrFolder(hWnd, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
             if (picked.empty()) {  break; }
 
             // 解密必须全是 .enc 文件
@@ -1951,18 +2279,18 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             m.caption = tr(L"任务尚未结束", L"Task still running");
             m.text = tr(
                 L"当前还有加/解密任务正在执行。\n\n"
-                L"「强制关闭」：立即关闭，可能留下未完成的输出文件\n"
+                L"「放弃操作并关闭」：立即关闭，未完成的输出文件会被删除\n"
                 L"「后台运行」：转入后台继续处理，完成后自动退出\n"
                 L"「取消」：返回程序，继续等待任务完成",
                 L"A file encryption/decryption task is still running.\n\n"
-                L"Force close: close now (may leave an incomplete output file)\n"
+                L"Give up and close: close now, incomplete output files are removed\n"
                 L"Run in background: keep processing, exit automatically when finished\n"
                 L"Cancel: go back and wait for the task to finish");
             m.icon = UiIcon::Warning;
             m.buttons = MB_YESNOCANCEL;
             // 左 -> 右：强制关闭 / 后台运行 / 取消。
             // 蓝色主按钮放在“取消”上——破坏性操作不该是默认高亮的那一个，否则仍然容易误触。
-            m.labels = { tr(L"强制关闭", L"Force close"),
+            m.labels = { tr(L"放弃操作并关闭", L"Give up and close"),
                          tr(L"后台运行", L"Run in background"),
                          tr(L"取消", L"Cancel") };
             m.primaryId = IDCANCEL;
@@ -2067,6 +2395,20 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_APP_QUEUE_CHANGED: {
+        std::vector<TaskMeta> tasks;
+        SnapshotTasks(tasks);
+        // 批量任务（>=2）自动展开清单，单个任务保持收起
+        if (tasks.size() >= 2) g_taskListExpanded = true;
+        if (tasks.empty()) {
+            g_taskListExpanded = false;
+            g_taskHotRow = g_taskHotCancel = -1;
+            g_taskDragActive = false;
+            KillTimer(hWnd, TASK_TIMER_ID);
+        }
+        else {
+            SetTimer(hWnd, TASK_TIMER_ID, 400, NULL);
+        }
+        SetBusyLayout(g_progVisible);
         InvalidateRect(hWnd, NULL, FALSE);
         return 0;
     }
@@ -2151,6 +2493,11 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         if (wParam == ANIM_TIMER_ID) {
             TickAnimation(hWnd);
+            return 0;
+        }
+        if (wParam == TASK_TIMER_ID) {
+            UpdateTaskThroughput();
+            InvalidateRect(hWnd, NULL, FALSE);
             return 0;
         }
         break;
@@ -2680,7 +3027,31 @@ static void ConfirmAndSecureDelete(HWND owner, std::vector<std::wstring> paths) 
     StartSecureDelete(std::move(files), passes, std::move(dirs));
 }
 
+// 任务清单里显示的名字：单文件给文件名，多文件给"N 个文件"
+static std::wstring TaskLabelOf(const TaskRequest& t) {
+    if (t.files.size() == 1) return FileNameOf(t.files[0]);
+    return std::to_wstring(t.files.size()) + tr(L" 个文件", L" files");
+}
+
 static void EnqueueAndRun(TaskRequest task) {
+    // 任务清单需要的展示信息在这里补齐（入队时文件列表已经定下来了）
+    task.meta.id        = g_taskSeq.fetch_add(1);
+    task.meta.fileCount = (int)task.files.size();
+    task.meta.label     = TaskLabelOf(task);
+    task.meta.kind      = task.isSecureDelete
+                              ? TaskKind::SecureDelete
+                              : (task.files.empty()
+                                     ? TaskKind::Encrypt
+                                     : (task.files[0].size() >= 4 &&
+                                        task.files[0].substr(task.files[0].size() - 4) == L".enc"
+                                            ? TaskKind::Decrypt
+                                            : TaskKind::Encrypt));
+    {
+        uint64_t bytes = 0;
+        for (const auto& f : task.files) bytes += FileSizeOfPath(f);
+        task.meta.bytes = bytes * (uint64_t)(1 + task.deletePasses);
+    }
+
     // 入队。已有 worker 在跑时**不再报错**，交给它按顺序处理后续任务。
     bool needStart = false;
     {
@@ -2709,6 +3080,12 @@ static void EnqueueAndRun(TaskRequest task) {
             g_taskQueue.pop_front();
         }
         g_taskRunning = 1;   // 开始执行：总数里要算上它
+        g_cancelCurrent = 0; // 新任务从"未取消"开始
+        {
+            std::lock_guard<std::mutex> lk(g_queueMutex);
+            g_runningMeta      = req.meta;
+            g_runningMetaValid = true;
+        }
 
         std::vector<std::wstring> files            = std::move(req.files);
         const bool                isSecureDelete   = req.isSecureDelete;
@@ -2723,7 +3100,18 @@ static void EnqueueAndRun(TaskRequest task) {
 
         // ---- 「安全删除」任务：与加解密完全分开的一条路径 ----
         if (isSecureDelete) {
-            RunSecureDeleteTask(files, reqDeletePasses, reqDirs);
+            try {
+                RunSecureDeleteTask(files, reqDeletePasses, reqDirs);
+            }
+            catch (const TaskCancelled&) {
+                // 已覆写的部分不再回滚（覆写本身是覆盖写，原内容已经没了），
+                // 只是停下来、不再继续处理后面的文件。
+            }
+            {
+                std::lock_guard<std::mutex> lk(g_queueMutex);
+                g_runningMetaValid = false;
+            }
+            g_cancelCurrent = 0;
             g_taskRunning = 0;
             g_tasksDone++;
             if (g_mainWnd) PostMessageW(g_mainWnd, WM_APP_QUEUE_CHANGED, 0, 0);
@@ -2849,6 +3237,12 @@ static void EnqueueAndRun(TaskRequest task) {
                 }
                 ++processed;
             }
+            catch (const TaskCancelled&) {
+                // 放弃当前文件：删掉没写完的输出（加密是直接写最终 .enc 的），
+                // 源文件在成功产出后才删，所以这里源文件天然是完整的。
+                DeleteFileW(out_path.c_str());
+                break;
+            }
             catch (const std::exception& e) {
                 const std::wstring werr = narrow_to_wstring(e.what());
                 std::wstring extra;
@@ -2870,6 +3264,11 @@ static void EnqueueAndRun(TaskRequest task) {
 
         ProgressFinish();
 
+        {
+            std::lock_guard<std::mutex> lk(g_queueMutex);
+            g_runningMetaValid = false;
+        }
+        g_cancelCurrent = 0;
         g_taskRunning = 0;
         g_tasksDone++;
         if (g_mainWnd) PostMessageW(g_mainWnd, WM_APP_QUEUE_CHANGED, 0, 0);

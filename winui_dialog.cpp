@@ -949,14 +949,16 @@ void ComputeLayout(UiDlgState* st, HDC dc) {
         }
     }
 
-    // 「不再提示」复选框（仅消息框）：单独一行，放在按钮上方
+    // 复选框（仅消息框）：单独一行，放在按钮上方。
+    // 方块必须是正方形 —— 之前用 18x22 画出来是个竖长条。
     if (!st->isPassword && !st->checkText.empty()) {
-        const int chkH = UiPx(22);
-        const int boxW = UiPx(18);
-        const int gap = UiPx(10);
+        const int chkH = UiPx(22);      // 行高（含文字行高）
+        const int boxS = UiPx(18);      // 正方形边长
+        const int gap  = UiPx(10);
         int tw = 0, th = 0;
-        MeasureText(dc, fBody, st->checkText, st->contentW - boxW - gap, true, &tw, &th);
-        st->rCheckBox = { st->contentX, y, st->contentX + boxW, y + chkH };
+        MeasureText(dc, fBody, st->checkText, st->contentW - boxS - gap, true, &tw, &th);
+        const int by = y + (chkH - boxS) / 2;
+        st->rCheckBox   = { st->contentX, by, st->contentX + boxS, by + boxS };
         st->rCheckLabel = { st->rCheckBox.right + gap, y,
                             st->rCheckBox.right + gap + tw, y + chkH };
         y += chkH + UiPx(12);
@@ -1719,7 +1721,7 @@ void PaintNormalDialog(HDC dc, UiDlgState* st, const RECT& rcClient) {
     if (st->isPassword && st->showDecoyOption)
         DrawHelpIcon(dc, st->rChkDecoyHelp);
 
-    // 「不再提示」复选框（消息框，父窗口自绘）
+    // 复选框（消息框，父窗口自绘）
     if (!IsRectEmpty(&st->rCheckBox)) {
         if (st->checkValue) {
             UiDrawRoundRect(dc, st->rCheckBox, UiPx(4), true, c.accent, false, c.accent);
@@ -1844,13 +1846,22 @@ static void StartUpdateCheck(HWND hwnd, UiDlgState* st) {
     }).detach();
 }
 
+// 打开 Microsoft Store 里本应用的页面。
+// ms-windows-store:// 是系统注册的 URI 协议，桌面程序用 ShellExecuteW 直接调起。
+static void OpenMicrosoftStore() {
+    ShellExecuteW(nullptr, L"open",
+                  L"ms-windows-store://pdp/?ProductId=9PK12VV60DDN",
+                  nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 static void DoCheckUpdate(HWND hwnd, UiDlgState* st) {
     if (!hwnd) hwnd = st ? st->hwnd : nullptr;
 
     // Store 版本走的是微软自己的更新通道；用本程序的「原地替换」去覆盖它
     // 可能出现权限/签名不一致的问题，所以先提醒一次（可勾选不再提示）。
+    // updateWarnSkip: 0 = 每次都问；1 = 记住并直接更新；2 = 记住并打开 Microsoft Store
     if (Settings().updateWarnSkip == 0) {
-        bool skip = false;
+        bool remember = false;
         UiMessage warn;
         warn.icon = UiIcon::Warning;
         warn.caption = tr(L"检查更新前请注意", L"Before checking for updates");
@@ -1859,17 +1870,30 @@ static void DoCheckUpdate(HWND hwnd, UiDlgState* st) {
             L"这可能会出现未知错误并损坏其他文件。",
             L"If you installed this app from the Microsoft Store, please do not update this way: "
             L"it may cause unexpected errors and corrupt other files.");
-        warn.buttons = MB_OKCANCEL;
-        warn.labels = { tr(L"确定", L"OK"), tr(L"返回", L"Back") };
-        warn.primaryId = IDOK;
-        warn.checkText = tr(L"不再提示", L"Don't show this again");
-        warn.checkInOut = &skip;
+        // 三个按钮：确定（直接检查更新）/ 打开 Microsoft Store / 返回
+        warn.buttons = MB_YESNOCANCEL;
+        warn.labels = { tr(L"确定", L"OK"),
+                        tr(L"打开 Microsoft Store", L"Open Microsoft Store"),
+                        tr(L"返回", L"Back") };
+        warn.primaryId = IDYES;
+        warn.checkText  = tr(L"记住我的操作", L"Remember my choice");
+        warn.checkInOut = &remember;
         warn.topmost = true;
-        if (UiShowMessage(hwnd, warn) != IDOK) return;   // 返回：不检查
-        if (skip) {
-            Settings().updateWarnSkip = 1;
+        const int r = UiShowMessage(hwnd, warn);
+        if (r == IDCANCEL) return;                       // 返回：不检查
+        if (remember) {
+            Settings().updateWarnSkip = (r == IDNO) ? 2 : 1;
             SettingsSave();
         }
+        if (r == IDNO) {                                 // 打开 Microsoft Store
+            OpenMicrosoftStore();
+            return;
+        }
+    }
+    else if (Settings().updateWarnSkip == 2) {
+        // 上次记住的是"走商店"：不再询问，直接开商店
+        OpenMicrosoftStore();
+        return;
     }
 
     // 放到工作线程里跑：原来同步执行会把消息循环卡住十几秒，
