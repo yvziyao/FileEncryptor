@@ -15,6 +15,8 @@ A streaming file encryption tool built on AES-256-GCM and PBKDF2-HMAC-SHA256. La
 * **Configurable deletion**: keep or overwrite-delete the source after encrypting; the encrypted file can be deleted directly after decrypting
 * **No third-party dependencies**: all cryptography uses the CNG (bcrypt) built into Windows — nothing else to install
 * **Format compatible**: the GUI and CLI use exactly the same file format and can decrypt each other's output
+* **Batch task list**: picking or dropping several files auto-expands a per-file list in the bottom-right corner — each row shows that file's own progress, ✕ skips just that file, drag reorders, and the list scrolls past 5 rows
+* **Files or whole folders**: each main button is a split button — click the left side to pick files, use the ▾ menu to pick a folder (or hold Shift / drop a folder onto the window)
 
 > **Platform**: Windows only. Cryptography is based on the CNG built into Windows;
 > the algorithms and file format are standard and platform-independent, but have not been
