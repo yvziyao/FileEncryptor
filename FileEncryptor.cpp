@@ -770,8 +770,10 @@ static std::vector<std::wstring> PickFilesMulti(HWND owner);
 
 // 选文件还是选文件夹。
 // 系统的文件对话框只能二选一（FOS_PICKFOLDERS 与 FOS_FILEMUSTEXIST 互斥，
-// 同时设置只会得到纯文件夹模式），没有"文件或文件夹都行"的模式。
-// 因此：对话框里放一个「选择整个文件夹」勾选项；另外 Shift+点击 = 直接弹文件夹选择框。
+// 同时设置只会得到纯文件夹模式），没有"文件或文件夹都行"的开关。
+// 所以改成"高亮什么就选什么"：高亮文件=文件、高亮文件夹=文件夹、
+// 双击进到某文件夹后直接点「选择」=当前文件夹（什么都高亮时也用当前文件夹）。
+// 另外 Shift+点击 = 直接弹纯文件夹选择框。
 static std::vector<std::wstring> PickFilesOrFolder(HWND owner, bool folderMode) {
     std::vector<std::wstring> out;
     if (folderMode) {
@@ -792,60 +794,47 @@ static std::vector<std::wstring> PickFilesMulti(HWND owner) {
     }
     DWORD opts = 0;
     if (SUCCEEDED(dlg->GetOptions(&opts))) {
-        dlg->SetOptions(opts | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+        // 故意不加 FOS_FILEMUSTEXIST：这样"高亮一个文件夹"也能被当作选择，
+        // 并且允许什么都不选（此时用当前所在文件夹）。
+        dlg->SetOptions(opts | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
     }
-
-    // 系统文件对话框不支持"文件和文件夹混选"：FOS_PICKFOLDERS 一开就只列文件夹、
-    // 且与 FOS_FILEMUSTEXIST 互斥（实测同时设置只会得到纯文件夹模式）。
-    // 所以在对话框里放一个勾选项，勾上时用"当前所在文件夹"作为选择结果。
-    const DWORD kPickFolderCheck = 1001;
-    IFileDialogCustomize* cust = nullptr;
-    if (SUCCEEDED(dlg->QueryInterface(IID_PPV_ARGS(&cust))) && cust) {
-        const wchar_t* tip = g_langEnglish
-            ? L"Select this whole folder (uses the current folder)"
-            : L"选择整个文件夹（使用当前所在文件夹）";
-        cust->AddCheckButton(kPickFolderCheck, tip, FALSE);
-    }
+    // 按钮一律叫「选择」：高亮什么就选什么
+    dlg->SetOkButtonLabel(g_langEnglish ? L"Select" : L"选择");
+    dlg->SetTitle(g_langEnglish ? L"Select files, or open a folder to select it"
+                                : L"选择文件；要选文件夹就双击进去，或直接高亮它");
 
     if (SUCCEEDED(dlg->Show(owner))) {
-        bool pickedFolder = false;
-        if (cust) {
-            BOOL checked = FALSE;
-            if (SUCCEEDED(cust->GetCheckButtonState(kPickFolderCheck, &checked)) && checked) {
-                IShellItem* folder = nullptr;
-                if (SUCCEEDED(dlg->GetFolder(&folder)) && folder) {
+        IShellItemArray* items = nullptr;
+        dlg->GetResults(&items);
+        DWORD n = 0;
+        if (items) items->GetCount(&n);
+        if (items && n > 0) {
+            for (DWORD i = 0; i < n; ++i) {
+                IShellItem* it = nullptr;
+                if (SUCCEEDED(items->GetItemAt(i, &it)) && it) {
                     PWSTR path = nullptr;
-                    if (SUCCEEDED(folder->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                    if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
                         out.push_back(path);
                         CoTaskMemFree(path);
-                        pickedFolder = true;
                     }
-                    folder->Release();
+                    it->Release();
                 }
             }
         }
-        if (!pickedFolder) {
-            IShellItemArray* items = nullptr;
-            if (SUCCEEDED(dlg->GetResults(&items)) && items) {
-                DWORD n = 0;
-                items->GetCount(&n);
-                for (DWORD i = 0; i < n; ++i) {
-                    IShellItem* it = nullptr;
-                    if (SUCCEEDED(items->GetItemAt(i, &it)) && it) {
-                        PWSTR path = nullptr;
-                        if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
-                            out.push_back(path);
-                            CoTaskMemFree(path);
-                        }
-                        it->Release();
-                    }
+        else {
+            // 没有高亮任何东西 → 就用"当前所在文件夹"
+            IShellItem* folder = nullptr;
+            if (SUCCEEDED(dlg->GetFolder(&folder)) && folder) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(folder->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                    out.push_back(path);
+                    CoTaskMemFree(path);
                 }
-                items->Release();
+                folder->Release();
             }
         }
+        if (items) items->Release();
     }
-
-    if (cust) cust->Release();
     dlg->Release();
     return out;
 }
@@ -2373,7 +2362,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
                             std::wstring right;
                             if (running) {
-                                right = std::to_wstring((int)(g_progShown + 0.5)) + L"%";
+                                // 这一行显示"该文件"的进度，不是整批任务的总进度
+                                const uint64_t ft = g_progFileTotal.load();
+                                const uint64_t fd = g_progFileDone.load();
+                                const int fp = (ft > 0) ? (int)(fd * 100 / ft)
+                                                         : (int)(g_progShown + 0.5);
+                                right = std::to_wstring(fp) + L"%";
                             }
                             else {
                                 right = tr(L"等待中", L"Queued");
