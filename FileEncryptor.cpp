@@ -785,6 +785,17 @@ static std::vector<std::wstring> PickFilesOrFolder(HWND owner, bool folderMode) 
     return PickFilesMulti(owner);
 }
 
+// 分裂按钮的「▾」菜单：选文件夹时置位，随后投递的 WM_COMMAND 会读到它。
+static bool g_pickFolderRequested = false;
+
+// 本次主操作要不要直接弹文件夹选择框（下拉菜单点了"选择文件夹"，或按住 Shift 点按钮）
+static bool PickFolderModeRequested() {
+    const bool folder = g_pickFolderRequested ||
+                        ((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+    g_pickFolderRequested = false;
+    return folder;
+}
+
 // 多选文件选择器。加密 / 解密 / 安全删除共用，所以按钮和拖放能走同一条批量流程。
 static std::vector<std::wstring> PickFilesMulti(HWND owner) {
     std::vector<std::wstring> out;
@@ -1108,6 +1119,9 @@ static void SetFocusRingFromKeyboard(bool fromKeyboard) {
     if (g_hBtn3) InvalidateRect(g_hBtn3, NULL, FALSE);
 }
 
+// 分裂按钮右侧「▾」区域的宽度（96dpi 设计值）：点这里是选文件夹
+static const int kMainBtnChev = 24;
+
 static LRESULT CALLBACK MainBtnSubclassProc(HWND h, UINT msg, WPARAM wParam, LPARAM lParam,
                                             UINT_PTR id, DWORD_PTR) {
     const int ctl = (int)id;
@@ -1130,9 +1144,36 @@ static LRESULT CALLBACK MainBtnSubclassProc(HWND h, UINT msg, WPARAM wParam, LPA
             StartAnimation();
         }
         break;
-    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDOWN: {
         SetFocusRingFromKeyboard(false);   // 鼠标操作：不再显示焦点环
+        // 三个主操作按钮：右端 ▾ 区点开"选文件/选文件夹"菜单
+        if (ctl >= 1 && ctl <= 3) {
+            RECT crc;
+            GetClientRect(h, &crc);
+            const int x = (int)(short)LOWORD(lParam);
+            if (x >= crc.right - UiPx(kMainBtnChev)) {
+                POINT pt;
+                GetCursorPos(&pt);
+                HMENU menu = CreatePopupMenu();
+                const std::wstring pickFile = tr(L"选择文件…", L"Select files…");
+                const std::wstring pickDir  = tr(L"选择文件夹…", L"Select folder…");
+                AppendMenuW(menu, MF_STRING, 1, pickFile.c_str());
+                AppendMenuW(menu, MF_STRING, 2, pickDir.c_str());
+                SetForegroundWindow(h);
+                const int cmd = TrackPopupMenu(menu,
+                                               TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                                               pt.x, pt.y, 0, h, nullptr);
+                DestroyMenu(menu);
+                PostMessageW(h, WM_NULL, 0, 0);   // 菜单收起的常规善后
+                if (cmd == 1 || cmd == 2) {
+                    g_pickFolderRequested = (cmd == 2);
+                    PostMessageW(GetParent(h), WM_COMMAND, MAKEWPARAM(ctl, 0), 0);
+                }
+                return 0;
+            }
+        }
         break;
+    }
     case WM_MOUSEWHEEL:
         // 滚轮会先发给"有焦点的子控件"（按钮），这里转发给主窗口去翻任务清单
         SendMessageW(GetParent(h), WM_MOUSEWHEEL, wParam, lParam);
@@ -1186,7 +1227,7 @@ static int MainButtonWidth() {
 
     ReleaseDC(NULL, dc);
 
-    const int bw = textW + UiPx(52);   // 左右各 26px 内边距
+    const int bw = textW + UiPx(52) + UiPx(kMainBtnChev);   // 左右内边距 + 右侧 ▾ 区
     return bw > UiPx(108) ? bw : UiPx(108);
 }
 
@@ -1901,12 +1942,30 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
             else {
+                // 三个主操作按钮是"分裂按钮"：左侧点=选文件，右侧 ▾=选文件夹
+                const bool splitBtn = (ctlId == 1 || ctlId == 2 || ctlId == 3);
+                RECT textRect = layoutRect;
+                if (splitBtn) {
+                    textRect.right -= UiPx(kMainBtnChev);
+                    // 分隔线
+                    const int sx = rc.right - UiPx(kMainBtnChev);
+                    RECT sep{ sx, rc.top + UiPx(11), sx + 1, rc.bottom - UiPx(11) };
+                    UiFillRect(dc, sep, UiBlend(fill, textColor, 0.35f));
+                }
                 // 文字用常规字重 + 灰度抗锯齿：
                 // 常规字重在中文界面下更清爽（半粗体会让笔画粘连）；
                 // 灰度抗锯齿是因为 ClearType 在饱和蓝底上会有明显彩边
-                UiDrawTextLine(dc, buf, layoutRect,
+                UiDrawTextLine(dc, buf, textRect,
                                UiFont(smallBtn ? UiPx(13) : UiPx(15), false, isPrimary),
                                textColor, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                if (splitBtn) {
+                    if (HFONT cf = UiIconFont(UiPx(10))) {
+                        RECT chevRc{ rc.right - UiPx(kMainBtnChev), rc.top,
+                                     rc.right, rc.bottom };
+                        UiDrawTextLine(dc, L"\uE70D", chevRc, cf, textColor,
+                                       DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    }
+                }
             }
 
             // 键盘焦点环：owner-draw 按钮没有系统默认的焦点矩形，必须自己画，
@@ -2493,8 +2552,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         // 安全删除：选文件 -> 二次确认 -> 入队（与加解密共用批量/进度/托盘）
         if (id == 3) {
-            std::vector<std::wstring> picked =
-                PickFilesOrFolder(hWnd, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+            const bool folderMode = PickFolderModeRequested();
+            std::vector<std::wstring> picked = PickFilesOrFolder(hWnd, folderMode);
             if (picked.empty()) {
                 break;
             }
@@ -2505,8 +2564,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (id == 1 || id == 2) { // 加密 / 解密（支持多选）
             const bool encrypting = (id == 1);
 
-            std::vector<std::wstring> picked =
-                PickFilesOrFolder(hWnd, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+            const bool folderMode = PickFolderModeRequested();
+            std::vector<std::wstring> picked = PickFilesOrFolder(hWnd, folderMode);
             if (picked.empty()) {  break; }
 
             // 解密必须全是 .enc 文件
