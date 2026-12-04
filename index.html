@@ -835,19 +835,23 @@
             <h2>应用预览</h2>
 <div class="screenshot-grid">
     <div class="screenshot-item">
-        <img src="encrypt.png" alt="加密界面截图">
+        <img data-shot="encrypt" src="encrypt.png" alt="加密界面截图" loading="lazy"
+             onerror="this.onerror=null;this.src='encrypt.png'">
         <p><i class="fas fa-lock" style="color:#2563eb;"></i> 加密文件界面</p>
     </div>
     <div class="screenshot-item">
-        <img src="decrypt.png" alt="解密界面截图">
+        <img data-shot="decrypt" src="decrypt.png" alt="解密界面截图" loading="lazy"
+             onerror="this.onerror=null;this.src='decrypt.png'">
         <p><i class="fas fa-unlock" style="color:#2563eb;"></i> 解密文件界面</p>
     </div>
     <div class="screenshot-item">
-        <img src="main.png" alt="主界面截图">
+        <img data-shot="main" src="main.png" alt="主界面截图" loading="lazy"
+             onerror="this.onerror=null;this.src='main.png'">
         <p><i class="fas fa-window-restore" style="color:#2563eb;"></i> 主程序界面</p>
     </div>
     <div class="screenshot-item">
-        <img src="settings.png" alt="设置界面截图">
+        <img data-shot="settings" src="settings.png" alt="设置界面截图" loading="lazy"
+             onerror="this.onerror=null;this.src='settings.png'">
         <p><i class="fas fa-sliders-h" style="color:#2563eb;"></i> 设置界面</p>
     </div>
 </div>
@@ -1258,6 +1262,7 @@
     function apply() {
         document.title = TITLES[lang];
         document.documentElement.setAttribute("lang", lang === "en" ? "en" : "zh-CN");
+    if (window.__feUpdateShots) window.__feUpdateShots();
         walk(document.body);
         var btn = document.getElementById("langToggle");
         if (btn) {
@@ -1281,6 +1286,32 @@
 
     // 供版本切换等外部逻辑在改动 DOM 后重新翻译
     window.__feApplyLang = apply;
+
+    // 应用预览截图：4 组（主界面/设置/加密/解密）× 中文·英文 × 亮色·暗色。
+    // 语言跟随页面当前的 lang，主题跟随系统 prefers-color-scheme（页面本身也是这么切色的）。
+    (function () {
+      var mq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+      function shotSuffix() {
+        var lang = (document.documentElement.getAttribute("lang") === "en") ? "en" : "zh";
+        var dark = mq && mq.matches;
+        return lang + "-" + (dark ? "dark" : "light");
+      }
+      function updateShots() {
+        var suffix = shotSuffix();
+        var imgs = document.querySelectorAll("img[data-shot]");
+        for (var i = 0; i < imgs.length; i++) {
+          var name = imgs[i].getAttribute("data-shot");
+          var next = name + "-" + suffix + ".png";
+          if (imgs[i].getAttribute("src") !== next) imgs[i].src = next;
+        }
+      }
+      window.__feUpdateShots = updateShots;
+      if (mq) {
+        if (mq.addEventListener) mq.addEventListener("change", updateShots);
+        else if (mq.addListener) mq.addListener(updateShots);
+      }
+      updateShots();
+    })();
 
     window.addEventListener("DOMContentLoaded", function () {
         checkOs();
