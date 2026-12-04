@@ -395,6 +395,7 @@ static void EndFileOrder() {
 // 清单视图状态（只在 UI 线程读写）
 static bool g_taskListExpanded = false;
 static int  g_taskScroll = 0;        // 清单滚动：第一条可见行的下标
+static int  g_taskRowsApplied = -1;  // 上一次布局时清单显示的行数（变化时要同步窗口高度）
 static int  g_taskHotRow = -1;        // 悬停 / 拖动经过的行
 static int  g_taskHotCancel = -1;     // 悬停的「放弃」按钮所在行
 static bool g_taskHotToggle = false;  // 悬停在小三角上
@@ -768,9 +769,9 @@ std::wstring PickFolderDialog(HWND owner, const std::wstring& initial) {
 static std::vector<std::wstring> PickFilesMulti(HWND owner);
 
 // 选文件还是选文件夹。
-// 系统的文件对话框只能二选一（FOS_PICKFOLDERS 与 FOS_FILEMUSTEXIST 互斥），
-// 没有"文件或文件夹都行"的模式，所以用 Shift 区分：
-// 普通点击 = 选文件（可多选）；按住 Shift 点击 = 选一个文件夹（整个目录递归处理）。
+// 系统的文件对话框只能二选一（FOS_PICKFOLDERS 与 FOS_FILEMUSTEXIST 互斥，
+// 同时设置只会得到纯文件夹模式），没有"文件或文件夹都行"的模式。
+// 因此：对话框里放一个「选择整个文件夹」勾选项；另外 Shift+点击 = 直接弹文件夹选择框。
 static std::vector<std::wstring> PickFilesOrFolder(HWND owner, bool folderMode) {
     std::vector<std::wstring> out;
     if (folderMode) {
@@ -785,13 +786,45 @@ static std::vector<std::wstring> PickFilesOrFolder(HWND owner, bool folderMode) 
 static std::vector<std::wstring> PickFilesMulti(HWND owner) {
     std::vector<std::wstring> out;
     IFileOpenDialog* dlg = nullptr;
-    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
-                                   IID_PPV_ARGS(&dlg))) && dlg) {
-        DWORD opts = 0;
-        if (SUCCEEDED(dlg->GetOptions(&opts))) {
-            dlg->SetOptions(opts | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&dlg))) || !dlg) {
+        return out;
+    }
+    DWORD opts = 0;
+    if (SUCCEEDED(dlg->GetOptions(&opts))) {
+        dlg->SetOptions(opts | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+    }
+
+    // 系统文件对话框不支持"文件和文件夹混选"：FOS_PICKFOLDERS 一开就只列文件夹、
+    // 且与 FOS_FILEMUSTEXIST 互斥（实测同时设置只会得到纯文件夹模式）。
+    // 所以在对话框里放一个勾选项，勾上时用"当前所在文件夹"作为选择结果。
+    const DWORD kPickFolderCheck = 1001;
+    IFileDialogCustomize* cust = nullptr;
+    if (SUCCEEDED(dlg->QueryInterface(IID_PPV_ARGS(&cust))) && cust) {
+        const wchar_t* tip = g_langEnglish
+            ? L"Select this whole folder (uses the current folder)"
+            : L"选择整个文件夹（使用当前所在文件夹）";
+        cust->AddCheckButton(kPickFolderCheck, tip, FALSE);
+    }
+
+    if (SUCCEEDED(dlg->Show(owner))) {
+        bool pickedFolder = false;
+        if (cust) {
+            BOOL checked = FALSE;
+            if (SUCCEEDED(cust->GetCheckButtonState(kPickFolderCheck, &checked)) && checked) {
+                IShellItem* folder = nullptr;
+                if (SUCCEEDED(dlg->GetFolder(&folder)) && folder) {
+                    PWSTR path = nullptr;
+                    if (SUCCEEDED(folder->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                        out.push_back(path);
+                        CoTaskMemFree(path);
+                        pickedFolder = true;
+                    }
+                    folder->Release();
+                }
+            }
         }
-        if (SUCCEEDED(dlg->Show(owner))) {
+        if (!pickedFolder) {
             IShellItemArray* items = nullptr;
             if (SUCCEEDED(dlg->GetResults(&items)) && items) {
                 DWORD n = 0;
@@ -810,8 +843,10 @@ static std::vector<std::wstring> PickFilesMulti(HWND owner) {
                 items->Release();
             }
         }
-        dlg->Release();
     }
+
+    if (cust) cust->Release();
+    dlg->Release();
     return out;
 }
 
@@ -1937,6 +1972,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_taskListExpanded = !g_taskListExpanded;
                 if (!g_taskListExpanded) g_taskScroll = 0;
                 ClampTaskScroll();
+                g_taskRowsApplied = VisibleTaskRows();
                 SetBusyLayout(g_progVisible);
                 InvalidateRect(hWnd, NULL, FALSE);
                 return 0;
@@ -1947,8 +1983,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             TaskRowRects(rc, tasks, rows, overflow);
             for (size_t i = 0; i < rows.size(); ++i) {
                 if (!PtInRect(&rows[i], pt)) continue;
+                const size_t cgi = (size_t)TaskRowIndex((int)i);
+                // 正在覆写的安全删除不给「放弃」：停下会留下半损文件，不如做完
+                const bool canCancel = !(cgi < tasks.size() && tasks[cgi].running &&
+                                         tasks[cgi].kind == TaskKind::SecureDelete);
                 const RECT cr = TaskCancelRect(rows[i]);
-                if (PtInRect(&cr, pt)) {
+                if (canCancel && PtInRect(&cr, pt)) {
                     CancelRowAt(TaskRowIndex((int)i));
                     if (g_mainWnd) PostMessageW(g_mainWnd, WM_APP_QUEUE_CHANGED, 0, 0);
                     return 0;
@@ -2344,14 +2384,18 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             UiDrawTextLine(dc, right, srt, UiFont(UiPx(12), false), c.textMuted,
                                            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-                            // 行尾「放弃」
-                            const RECT cr = TaskCancelRect(rows[i]);
-                            if ((int)i == g_taskHotCancel)
-                                UiDrawRoundRect(dc, cr, UiPx(3), true, c.bg, false, c.bg);
-                            HFONT xi = UiIconFont(UiPx(10));
-                            if (xi)
-                                UiDrawTextLine(dc, L"\uE711", cr, xi, c.textMuted,
-                                               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                            // 行尾「放弃」；正在覆写的安全删除不给放弃（半损文件更糟）
+                            const bool showCancel =
+                                !(running && t.kind == TaskKind::SecureDelete);
+                            if (showCancel) {
+                                const RECT cr = TaskCancelRect(rows[i]);
+                                if ((int)i == g_taskHotCancel)
+                                    UiDrawRoundRect(dc, cr, UiPx(3), true, c.bg, false, c.bg);
+                                HFONT xi = UiIconFont(UiPx(10));
+                                if (xi)
+                                    UiDrawTextLine(dc, L"\uE711", cr, xi, c.textMuted,
+                                                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                            }
                         }
                         // 超过一屏时画一条细滚动条（原生 scrollbar 控件在这种自绘弹层里不协调）
                         if ((int)tasks.size() > (int)rows.size() && !rows.empty()) {
@@ -2711,6 +2755,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         if (wParam == TASK_TIMER_ID) {
             UpdateTaskThroughput();
+            // 清单行数会随着文件完成而减少：这里同步窗口高度，避免列表上方空出一块
+            const int rowsNow = VisibleTaskRows();
+            if (rowsNow != g_taskRowsApplied) {
+                g_taskRowsApplied = rowsNow;
+                SetBusyLayout(g_progVisible);
+            }
             InvalidateRect(hWnd, NULL, FALSE);
             return 0;
         }
