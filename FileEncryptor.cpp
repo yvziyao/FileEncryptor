@@ -322,6 +322,7 @@ struct TaskMeta {
     std::wstring              label;
     int                       fileCount;
     uint64_t                  bytes;      // 整批的总工作量
+    int                       passes;    // 覆写趟数（安全删除为 1+deletePasses，其它为 1）
     std::vector<std::wstring> files;      // 清单按文件逐行展示
     std::vector<uint64_t>     fileBytes;  // 与 files 一一对应
 };
@@ -395,7 +396,8 @@ static void EndFileOrder() {
 // 清单视图状态（只在 UI 线程读写）
 static bool g_taskListExpanded = false;
 static int  g_taskScroll = 0;        // 清单滚动：第一条可见行的下标
-static int  g_taskRowsApplied = -1;  // 上一次布局时清单显示的行数（变化时要同步窗口高度）
+static int  g_taskRowsApplied = -1;   // 上一次布局时清单显示的行数（变化时要同步窗口高度）
+static int  g_taskDropRow = -1;      // 拖动排序的目标行（-1 = 无），用来画插入位置的粗线
 static int  g_taskHotRow = -1;        // 悬停 / 拖动经过的行
 static int  g_taskHotCancel = -1;     // 悬停的「放弃」按钮所在行
 static bool g_taskHotToggle = false;  // 悬停在小三角上
@@ -771,9 +773,8 @@ static std::vector<std::wstring> PickFilesMulti(HWND owner);
 // 选文件还是选文件夹。
 // 系统的文件对话框只能二选一（FOS_PICKFOLDERS 与 FOS_FILEMUSTEXIST 互斥，
 // 同时设置只会得到纯文件夹模式），没有"文件或文件夹都行"的开关。
-// 所以改成"高亮什么就选什么"：高亮文件=文件、高亮文件夹=文件夹、
-// 双击进到某文件夹后直接点「选择」=当前文件夹（什么都高亮时也用当前文件夹）。
-// 另外 Shift+点击 = 直接弹纯文件夹选择框。
+// 实测"高亮文件夹再点确定"只会进入该文件夹、不会返回它（shell 行为），
+// 所以对话框只负责选文件；Shift+点击 = 直接弹纯文件夹选择框。
 static std::vector<std::wstring> PickFilesOrFolder(HWND owner, bool folderMode) {
     std::vector<std::wstring> out;
     if (folderMode) {
@@ -794,21 +795,20 @@ static std::vector<std::wstring> PickFilesMulti(HWND owner) {
     }
     DWORD opts = 0;
     if (SUCCEEDED(dlg->GetOptions(&opts))) {
-        // 故意不加 FOS_FILEMUSTEXIST：这样"高亮一个文件夹"也能被当作选择，
-        // 并且允许什么都不选（此时用当前所在文件夹）。
-        dlg->SetOptions(opts | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        dlg->SetOptions(opts | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
     }
-    // 按钮一律叫「选择」：高亮什么就选什么
+    // 注：shell 不支持"文件和文件夹混选"。高亮文件夹再点确定只会进入该文件夹，
+    // 所以这里只做选文件；选整个文件夹请按住 Shift 点主按钮（或直接把文件夹拖进来）。
     dlg->SetOkButtonLabel(g_langEnglish ? L"Select" : L"选择");
-    dlg->SetTitle(g_langEnglish ? L"Select files, or open a folder to select it"
-                                : L"选择文件；要选文件夹就双击进去，或直接高亮它");
+    dlg->SetTitle(g_langEnglish ? L"Select file(s) — hold Shift to pick a folder"
+                                : L"选择文件（要选择整个文件夹：按住 Shift 点按钮，或直接拖进来）");
 
     if (SUCCEEDED(dlg->Show(owner))) {
         IShellItemArray* items = nullptr;
         dlg->GetResults(&items);
         DWORD n = 0;
         if (items) items->GetCount(&n);
-        if (items && n > 0) {
+        {
             for (DWORD i = 0; i < n; ++i) {
                 IShellItem* it = nullptr;
                 if (SUCCEEDED(items->GetItemAt(i, &it)) && it) {
@@ -819,18 +819,6 @@ static std::vector<std::wstring> PickFilesMulti(HWND owner) {
                     }
                     it->Release();
                 }
-            }
-        }
-        else {
-            // 没有高亮任何东西 → 就用"当前所在文件夹"
-            IShellItem* folder = nullptr;
-            if (SUCCEEDED(dlg->GetFolder(&folder)) && folder) {
-                PWSTR path = nullptr;
-                if (SUCCEEDED(folder->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
-                    out.push_back(path);
-                    CoTaskMemFree(path);
-                }
-                folder->Release();
             }
         }
         if (items) items->Release();
@@ -1249,6 +1237,7 @@ struct TaskRowItem {
     TaskKind     kind;
     std::wstring label;     // 文件名
     uint64_t     bytes;
+    int          passes = 1; // 覆写趟数，用于把"该文件进度"折算成整文件百分比
     bool         running;   // 正在处理的那一个
 };
 
@@ -1269,6 +1258,7 @@ static void SnapshotRows(std::vector<TaskRowItem>& out) {
             it.label     = FileNameOf(g_runningMeta.files[(size_t)i]);
             it.bytes     = (size_t)i < g_runningMeta.fileBytes.size()
                                ? g_runningMeta.fileBytes[(size_t)i] : 0;
+            it.passes    = g_runningMeta.passes > 0 ? g_runningMeta.passes : 1;
             it.running   = running;
             out.push_back(std::move(it));
         };
@@ -1286,6 +1276,7 @@ static void SnapshotRows(std::vector<TaskRowItem>& out) {
             it.kind      = t.meta.kind;
             it.label     = FileNameOf(t.meta.files[i]);
             it.bytes     = i < t.meta.fileBytes.size() ? t.meta.fileBytes[i] : 0;
+            it.passes    = t.meta.passes > 0 ? t.meta.passes : 1;
             it.running   = false;
             out.push_back(std::move(it));
         }
@@ -1988,6 +1979,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (gi < tasks.size() && !tasks[gi].running) {
                         g_taskDragActive = true;
                         g_taskDragFrom   = (int)gi;
+                        g_taskDropRow    = (int)gi;
                     }
                     SetCapture(hWnd);
                 }
@@ -2000,6 +1992,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_LBUTTONUP: {
         if (g_taskDragActive) {
             g_taskDragActive = false;
+            g_taskDropRow = -1;
             ReleaseCapture();
             RECT rc;
             GetClientRect(hWnd, &rc);
@@ -2008,11 +2001,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             std::vector<RECT> rows;
             RECT overflow = {};
             TaskRowRects(rc, tasks, rows, overflow);
-            const POINT pt = { (int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam) };
-            for (size_t i = 0; i < rows.size(); ++i) {
-                if (PtInRect(&rows[i], pt)) { MoveRow(g_taskDragFrom, TaskRowIndex((int)i)); break; }
+            if (g_taskDropRow >= 0 && g_taskDropRow < (int)rows.size() &&
+                g_taskDropRow != g_taskDragFrom) {
+                MoveRow(g_taskDragFrom, TaskRowIndex(g_taskDropRow));
             }
             g_taskDragFrom = -1;
+            g_taskDropRow  = -1;
             g_taskHotRow  = -1;
             InvalidateRect(hWnd, NULL, FALSE);
             return 0;
@@ -2021,6 +2015,31 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_MOUSEMOVE: {
+        // 拖动排序：实时算出当前指针落在第几行，用来画插入位置的粗线
+        if (g_taskDragActive) {
+            std::vector<TaskRowItem> dt;
+            SnapshotRows(dt);
+            RECT drc;
+            GetClientRect(hWnd, &drc);
+            std::vector<RECT> drows;
+            RECT dov = {};
+            TaskRowRects(drc, dt, drows, dov);
+            const POINT dpt = { (int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam) };
+            int target = -1;
+            if (!drows.empty()) {
+                if (dpt.y <= drows.front().top) target = 0;
+                else if (dpt.y >= drows.back().bottom) target = (int)drows.size() - 1;
+                else {
+                    for (size_t i = 0; i < drows.size(); ++i) {
+                        if (PtInRect(&drows[i], dpt)) { target = (int)i; break; }
+                    }
+                }
+            }
+            if (target != g_taskDropRow) {
+                g_taskDropRow = target;
+                InvalidateRect(hWnd, NULL, FALSE);
+            }
+        }
         // 任务清单的悬停高亮（小三角 / 行 / 放弃按钮）
         {
             std::vector<TaskRowItem> tasks;
@@ -2363,10 +2382,16 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             std::wstring right;
                             if (running) {
                                 // 这一行显示"该文件"的进度，不是整批任务的总进度
+                                // 安全删除是多趟覆写：g_progFileDone 跨趟累加，
+                                // 所以要用 单趟大小 × 趟数 当分母，否则第一趟就跑满 100%。
                                 const uint64_t ft = g_progFileTotal.load();
                                 const uint64_t fd = g_progFileDone.load();
-                                const int fp = (ft > 0) ? (int)(fd * 100 / ft)
-                                                         : (int)(g_progShown + 0.5);
+                                const int passes = t.passes > 0 ? t.passes : 1;
+                                int fp = (ft > 0)
+                                           ? (int)(fd * 100 / (ft * (uint64_t)passes))
+                                           : (int)(g_progShown + 0.5);
+                                if (fp < 0) fp = 0;
+                                if (fp > 100) fp = 100;
                                 right = std::to_wstring(fp) + L"%";
                             }
                             else {
@@ -2391,6 +2416,18 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                                    DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                             }
                         }
+                        // 拖动排序时，用一条深色粗线标出目标位置
+                        if (g_taskDragActive && g_taskDropRow >= 0 &&
+                            g_taskDropRow < (int)rows.size() && g_taskDropRow != g_taskDragFrom) {
+                            const int thick = UiPx(3);
+                            const int y = (g_taskDragFrom < g_taskDropRow)
+                                        ? rows[(size_t)g_taskDropRow].bottom - thick / 2
+                                        : rows[(size_t)g_taskDropRow].top - thick / 2;
+                            RECT line{ rows[0].left + UiPx(4), y,
+                                       rows[0].right - UiPx(4), y + thick };
+                            UiDrawRoundRect(dc, line, thick / 2, true, c.text, false, c.text);
+                        }
+
                         // 超过一屏时画一条细滚动条（原生 scrollbar 控件在这种自绘弹层里不协调）
                         if ((int)tasks.size() > (int)rows.size() && !rows.empty()) {
                             const int padR = UiPx(kMainSideMargin);
@@ -3323,6 +3360,7 @@ static void EnqueueAndRun(TaskRequest task) {
             task.meta.fileBytes.push_back(sz * (uint64_t)(1 + task.deletePasses));
             bytes += sz;
         }
+        task.meta.passes = task.isSecureDelete ? (1 + task.deletePasses) : 1;
         task.meta.bytes = bytes * (uint64_t)(1 + task.deletePasses);
     }
 
