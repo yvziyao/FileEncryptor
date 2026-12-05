@@ -81,6 +81,19 @@ foreach ($f in @($gui, $cli)) {
     Copy-Item $f $payload
 }
 
+# 防呆：包里的 exe 版本必须和清单版本一致，否则就是拿旧产物打了新版本的包
+# （踩过：Release 目录还是上一版的 exe，打出来的包外壳是 1.0.6、里面是 1.0.5）。
+$exeVer = (Get-Item $gui).VersionInfo.FileVersion
+$wantVer = ($Version -split '\.')[0..2] -join '.'
+if ([string]::IsNullOrWhiteSpace($exeVer)) {
+    throw "x64\Release\FileEncryptor.exe 没有版本资源（$exeVer）——请重新运行 build_setup.cmd"
+}
+if ($exeVer -ne $wantVer) {
+    throw ("版本不一致：清单/参数是 $wantVer，但 x64\Release\FileEncryptor.exe 是 $exeVer。" +
+           "请先重新构建（build_setup.cmd）再打包。")
+}
+Write-Host "包内 exe 版本校验通过: $exeVer"
+
 # ---------------------------------------------------------------- 2) 生成商店图标
 # MSIX 的磁贴/商店图标必须由清单指定的图片文件提供（Windows 不会像
 # MSI/EXE 安装包那样自动从 exe 取图标），所以这些资源是**必需**的。
