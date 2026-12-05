@@ -16,7 +16,7 @@
 
   <Identity Name="7C5755A7.FileEncryptorTool"
             Publisher="CN=E32D2E7E-BEF0-4FD4-9E1C-223A58045E08"
-            Version="1.0.4.0"
+            Version="1.0.5.0"
             ProcessorArchitecture="x64" />
 
   <!-- DisplayName 必须是 Partner Center 里**已保留**的应用名称（这里是
