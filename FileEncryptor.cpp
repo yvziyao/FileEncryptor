@@ -203,7 +203,7 @@ enum class PwdCollect { Ok, Cancelled, Blocked };
 
 // ==================== 资源管理器右键菜单：启动请求 ====================
 // 类型定义放在这里（而不是 WinMain 旁边），因为 WndProc 的 WM_COPYDATA 要用到。
-enum class LaunchKind { None = 0, Encrypt = 1, SecureDelete = 2 };
+enum class LaunchKind { None = 0, Encrypt = 1, SecureDelete = 2, Decrypt = 3 };
 
 struct LaunchRequest {
     LaunchKind kind = LaunchKind::None;
@@ -294,9 +294,29 @@ static void DispatchLaunch(HWND hWnd, const std::vector<std::wstring>& files, in
 
     if (kind == 2) {                 // --secure-delete
         ConfirmAndSecureDelete(hWnd, files);
-    } else if (kind == 1) {          // --encrypt
-        PostFilesAsDrop(hWnd, files);
+        return;
     }
+
+    // 加密 / 解密 / 未指定：都走拖放流程（它自己按 .enc 后缀判定方向）。
+    // 但用户显式指定了方向时，把方向不符的文件挑掉，免得把 .enc 又加密一次。
+    std::vector<std::wstring> keep;
+    keep.reserve(files.size());
+    for (const auto& f : files) {
+        const bool isEnc = f.size() >= 4 && f.substr(f.size() - 4) == L".enc";
+        if (kind == 1 && isEnc)  continue;   // --encrypt 只处理普通文件
+        if (kind == 3 && !isEnc) continue;   // --decrypt 只处理 .enc
+        keep.push_back(f);
+    }
+    if (keep.empty()) {
+        ShowUiMessage(hWnd, UiIcon::Warning, tr(L"没有可处理的文件", L"Nothing to process"),
+                      kind == 3
+                         ? tr(L"选中的文件都不是加密文件（.enc）。", L"None of the selected files is an encrypted (.enc) file.")
+                         : tr(L"选中的文件都是加密文件（.enc），请用解密。",
+                              L"The selected files are already encrypted (.enc); use decrypt instead."),
+                      false);
+        return;
+    }
+    PostFilesAsDrop(hWnd, keep);
 }
 
 // 加密前收集密码，同时让用户配置该文件的防暴力破解策略
@@ -3794,6 +3814,7 @@ static LaunchRequest ParseLaunchArgs() {
         const std::wstring a = argv[i];
         if (a == L"--encrypt")            req.kind = LaunchKind::Encrypt;
         else if (a == L"--secure-delete") req.kind = LaunchKind::SecureDelete;
+        else if (a == L"--decrypt")       req.kind = LaunchKind::Decrypt;
         else if (!a.empty() && a[0] != L'-') req.files.push_back(a);
     }
     LocalFree(argv);
@@ -3894,7 +3915,7 @@ static void ApplyShellMenuSetting() {
 
 // 把请求转发给已在运行的实例；成功返回 true
 static bool ForwardToExisting(const LaunchRequest& req) {
-    if (req.files.empty() || req.kind == LaunchKind::None) return false;
+    if (req.files.empty()) return false;
     const std::vector<BYTE> buf = PackLaunch(req);
 
     // 第一个实例可能还在建窗口，重试几秒（右键多选时会同时冒出多个进程）
@@ -3938,7 +3959,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
     HANDLE hSingle = CreateMutexW(NULL, TRUE, L"FileEncryptor.SingleInstance");
     const bool isFirstInstance = (hSingle != NULL && GetLastError() != ERROR_ALREADY_EXISTS);
-    if (!isFirstInstance && launch.kind != LaunchKind::None) {
+    // 注意：判据是「有没有文件」，不能是「有没有显式开关」——
+    // 直接双击 / 命令行传 .enc 文件时时 kind 是 None，旧写法会把请求整个丢掉，
+    // 表现为「拖进去能解密，但 FileEncryptor.exe xxx.enc 什么都不做」。
+    if (!isFirstInstance && !launch.files.empty()) {
         // 已有实例在跑：把文件交过去，自己立刻退出
         if (ForwardToExisting(launch)) return 0;
         // 转发失败（对方还没建好窗口）就自己当第一个实例继续
@@ -3948,7 +3972,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     // 设置里关掉时会顺手把已注册的菜单项删掉
     ApplyShellMenuSetting();
 
-    if (launch.kind != LaunchKind::None && !launch.files.empty()) {
+    if (!launch.files.empty()) {
         g_pendingLaunch = launch.files;
         g_pendingKind = (int)launch.kind;
         g_hasPendingLaunch = true;
