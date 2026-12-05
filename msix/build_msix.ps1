@@ -19,6 +19,8 @@
 #>
 param(
     [string]$Version = "",
+    # -Unsigned：不签名。上传 Microsoft Store 时用这个即可（商店会用自己的证书重签）
+    [switch]$Unsigned,
     [string]$CertPassword = "FileEncryptorMsix"
 )
 
@@ -201,6 +203,13 @@ Write-Host ("清单版本 " + $idVer + " / 平台最低 " + $minVer)
 if (-not (Test-Path $msixOut)) { throw "打包失败" }
 
 # ---------------------------------------------------------------- 5) 签名（本地侧载用）
+if ($Unsigned) {
+    Write-Host "已跳过签名（-Unsigned）：这个包用于上传 Microsoft Store，商店会重签。"
+    $item0 = Get-Item $msixOut
+    Write-Host ("MSIX 就绪（未签名）: " + $item0.FullName)
+    Write-Host ("SHA256: " + (Get-FileHash $msixOut -Algorithm SHA256).Hash)
+    return
+}
 $publisherCn = ([regex]::Match($manifest, 'Publisher="([^"]+)"')).Groups[1].Value
 $pfx = Join-Path $stage "FileEncryptor-test.pfx"
 $cert = Get-ChildItem Cert:\CurrentUser\My |
@@ -217,6 +226,9 @@ if ($cert) {
     $pwd = ConvertTo-SecureString -String $CertPassword -Force -AsPlainText
     Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $pwd | Out-Null
     & $signtool sign /fd SHA256 /f $pfx /p $CertPassword /a $msixOut | Write-Host
+    $cerPath = Join-Path $stage "FileEncryptor-test.cer"
+    Export-Certificate -Cert $cert -FilePath $cerPath -Type CERT | Out-Null
+    Write-Host ("已导出证书: " + $cerPath + "（侧载前双击 → 安装到「受信任的根证书颁发机构」）")
     Write-Host "已签名（本地测试证书）。侧载前需把该证书导入「受信任的根证书颁发机构」。"
 }
 else {
