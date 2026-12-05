@@ -1,9 +1,14 @@
-<#
+﻿<#
   构建 FileEncryptor 的 MSIX 包。
 
   用法：
       powershell -ExecutionPolicy Bypass -File msix\build_msix.ps1
-      powershell -ExecutionPolicy Bypass -File msix\build_msix.ps1 -Version 1.0.1.0
+      powershell -ExecutionPolicy Bypass -File msix\build_msix.ps1
+      powershell -ExecutionPolicy Bypass -File msix\build_msix.ps1 -Version 1.0.5.0
+
+  ⚠️ 不带 -Version 时，版本号**取自 msix\AppxManifest.xml 里 <Identity Version>**，
+     保证「清单写什么就打什么包」。以前默认值硬编码成 1.0.1.0，导致改了清单
+     却始终打出 1.0.1.0 的包，商店报「全名相同的两个程序包内容不同」。
 
   产出：x64\msix\FileEncryptor.msix（已用本地自签名证书签名，可直接侧载测试）
 
@@ -13,7 +18,7 @@
      但 Publisher 必须与商店账号一致，否则包会被拒绝。
 #>
 param(
-    [string]$Version = "1.0.1.0",
+    [string]$Version = "",
     [string]$CertPassword = "FileEncryptorMsix"
 )
 
@@ -39,6 +44,17 @@ function Find-SdkTool([string]$name) {
 
 $makeappx = Find-SdkTool "makeappx.exe"
 $signtool = Find-SdkTool "signtool.exe"
+# 未显式指定时从清单读版本，避免"清单改了但打出来的包还是老版本"
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $manifestPathForVer = Join-Path $PSScriptRoot "AppxManifest.xml"
+    if (-not (Test-Path $manifestPathForVer)) { throw "找不到清单: $manifestPathForVer" }
+    $verMatch = [regex]::Match((Get-Content -Raw -Encoding UTF8 $manifestPathForVer),
+                               '<Identity[^>]*?\sVersion="([0-9.]+)"')
+    if (-not $verMatch.Success) { throw "无法从清单读取 <Identity Version>" }
+    $Version = $verMatch.Groups[1].Value
+    Write-Host "版本号取自清单: $Version"
+}
+
 # Microsoft Store 要求清单版本号的**最后一位（revision）必须是 0**，
 # 例如 1.0.2.0 可以、1.0.2.5 会被拒：
 #   "不允许应用在应用清单中指定版本号不为零的版本"
