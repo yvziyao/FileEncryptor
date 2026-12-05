@@ -1,0 +1,50 @@
+// version.rc - 主程序的版本资源（资源管理器「属性 → 详细信息」）。
+// 版本号从 app_version.h 来，不要在这里手写数字。
+#include <winver.h>
+#include "app_version.h"
+
+#pragma code_page(65001)
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION FE_VER_MAJOR,FE_VER_MINOR,FE_VER_PATCH,FE_VER_BUILD
+ PRODUCTVERSION FE_VER_MAJOR,FE_VER_MINOR,FE_VER_PATCH,FE_VER_BUILD
+ FILEFLAGSMASK 0x3fL
+#ifdef _DEBUG
+ FILEFLAGS 0x1L
+#else
+ FILEFLAGS 0x0L
+#endif
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"        // 简体中文 / Unicode
+        BEGIN
+            VALUE "CompanyName",      "yvziyao"
+            VALUE "FileDescription",  "文件加密工具"
+            VALUE "FileVersion",      FE_VER_STR
+            VALUE "InternalName",     "FileEncryptor"
+            VALUE "LegalCopyright",   "MIT License"
+            VALUE "OriginalFilename", "FileEncryptor.exe"
+            VALUE "ProductName",      "FileEncryptor"
+            VALUE "ProductVersion",   FE_VER_STR
+        END
+        BLOCK "040904B0"        // English (US) / Unicode
+        BEGIN
+            VALUE "CompanyName",      "yvziyao"
+            VALUE "FileDescription",  "File Encryptor"
+            VALUE "FileVersion",      FE_VER_STR
+            VALUE "InternalName",     "FileEncryptor"
+            VALUE "LegalCopyright",   "MIT License"
+            VALUE "OriginalFilename", "FileEncryptor.exe"
+            VALUE "ProductName",      "FileEncryptor"
+            VALUE "ProductVersion",   FE_VER_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200, 0x409, 1200
+    END
+END

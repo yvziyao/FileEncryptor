@@ -2,6 +2,9 @@
 // 注意：RCDATA 引用的文件必须先生成（先构建 GUI 与 CLI，再编译本文件）。
 #include <windows.h>
 #include "setup_res.h"
+#include "app_version.h"
+
+#pragma code_page(65001)
 
 IDI_SETUP_ICON ICON "favicon.ico"
 
@@ -10,3 +13,44 @@ IDI_SETUP_ICON ICON "favicon.ico"
 
 IDR_PAYLOAD_GUI RCDATA "x64\\Release\\FileEncryptor.exe"
 IDR_PAYLOAD_CLI RCDATA "x64\\Release\\enc.exe"
+
+// 安装程序的版本资源
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION FE_VER_MAJOR,FE_VER_MINOR,FE_VER_PATCH,FE_VER_BUILD
+ PRODUCTVERSION FE_VER_MAJOR,FE_VER_MINOR,FE_VER_PATCH,FE_VER_BUILD
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName",      "yvziyao"
+            VALUE "FileDescription",  "FileEncryptor 安装程序"
+            VALUE "FileVersion",      FE_VER_STR
+            VALUE "InternalName",     "FileEncryptorSetup"
+            VALUE "LegalCopyright",   "MIT License"
+            VALUE "OriginalFilename", "FileEncryptorSetup.exe"
+            VALUE "ProductName",      "FileEncryptor"
+            VALUE "ProductVersion",   FE_VER_STR
+        END
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "yvziyao"
+            VALUE "FileDescription",  "FileEncryptor Setup"
+            VALUE "FileVersion",      FE_VER_STR
+            VALUE "InternalName",     "FileEncryptorSetup"
+            VALUE "LegalCopyright",   "MIT License"
+            VALUE "OriginalFilename", "FileEncryptorSetup.exe"
+            VALUE "ProductName",      "FileEncryptor"
+            VALUE "ProductVersion",   FE_VER_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200, 0x409, 1200
+    END
+END

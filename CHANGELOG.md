@@ -3,6 +3,15 @@
 发版时在 `Release` 流程里会自动取本文件中与 tag 同名的章节作为发行说明
 （见 `.github/workflows/release.yml` 的 "Extract release notes" 步骤）。
 
+## v1.0.6
+
+- 主程序与安装程序补上版本资源：资源管理器「属性 → 详细信息」现在能看到
+  文件版本 / 产品版本 / 说明（此前是空的）
+- 版本号收敛到单一来源 `app_version.h`，exe 版本资源、更新检查显示、
+  卸载项 DisplayVersion 都从它派生，不再三处手改
+- 修复 MSIX 打包脚本默认版本写死为 1.0.1.0 的问题：现在不传 `-Version`
+  时从 `msix/AppxManifest.xml` 读取，避免"清单改了、包还是老版本"
+
 ## v1.0.5
 
 **修复**

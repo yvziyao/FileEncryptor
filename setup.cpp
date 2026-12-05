@@ -20,6 +20,7 @@
 #include <string>
 
 #include "setup_res.h"
+#include "app_version.h"
 
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "shlwapi.lib")
@@ -287,7 +288,7 @@ void WriteUninstallInfo(const std::wstring& dir) {
                        (DWORD)((v.size() + 1) * sizeof(wchar_t)));
     };
     setSz(L"DisplayName", L"FileEncryptor");
-    setSz(L"DisplayVersion", L"1.0.5");     // 发版时与 FE_APP_VERSION 一起改
+    setSz(L"DisplayVersion", FE_VER_WSTR);  // 版本号唯一来源：app_version.h
     setSz(L"Publisher", L"虞子尧");
     setSz(L"DisplayIcon", exe);
     setSz(L"InstallLocation", dir);
